@@ -36,7 +36,7 @@ The bot and website share the same portfolio (`data/state.json`), so a stock you
 
 ## Run it online (phone only, free)
 
-[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/lakshaykaushik215-sketch/stockpulse)
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/lakshaykaushik215-sketch/Stockpulse)
 
 1. Tap **Deploy to Render** above and sign in (Sign in with GitHub is easiest).
 2. Render shows a form. Paste your BotFather token into **TELEGRAM_BOT_TOKEN** and tap **Deploy Blueprint** (or **Apply**). The first build takes 3 to 5 minutes.
