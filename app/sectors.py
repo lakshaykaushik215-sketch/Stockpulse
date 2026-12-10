@@ -1,0 +1,63 @@
+"""Which area of the economy each stock is in, and whether too much money sits in one area."""
+import time
+
+# Fallback for well-known NSE names (used when Yahoo doesn't answer)
+KNOWN = {
+    "Banks": "HDFCBANK ICICIBANK SBIN KOTAKBANK AXISBANK INDUSINDBK BANKBARODA PNB CANBK IDFCFIRSTB FEDERALBNK AUBANK YESBANK UNIONBANK BANDHANBNK",
+    "Finance": "BAJFINANCE BAJAJFINSV SHRIRAMFIN CHOLAFIN MUTHOOTFIN LICHSGFIN PFC RECLTD JIOFIN SBICARD HDFCLIFE SBILIFE ICICIPRULI ICICIGI LICI HDFCAMC IRFC",
+    "IT": "TCS INFY WIPRO HCLTECH TECHM LTIM PERSISTENT COFORGE MPHASIS OFSS KPITTECH TATAELXSI",
+    "Oil & gas": "RELIANCE ONGC IOC BPCL HINDPETRO GAIL OIL PETRONET ADANITOTAL",
+    "Cars & auto": "MARUTI TATAMOTORS M&M BAJAJ-AUTO HEROMOTOCO EICHERMOT TVSMOTOR ASHOKLEY BOSCHLTD MOTHERSON TMPV TMCV",
+    "FMCG": "HINDUNILVR ITC NESTLEIND BRITANNIA DABUR MARICO GODREJCP COLPAL TATACONSUM VBL UBL",
+    "Pharma & health": "SUNPHARMA DRREDDY CIPLA DIVISLAB LUPIN AUROPHARMA TORNTPHARM ZYDUSLIFE APOLLOHOSP MAXHEALTH MANKIND ALKEM BIOCON",
+    "Metals": "TATASTEEL JSWSTEEL HINDALCO VEDL SAIL NMDC COALINDIA JINDALSTEL NATIONALUM HINDZINC",
+    "Power": "NTPC POWERGRID TATAPOWER ADANIPOWER ADANIGREEN NHPC JSWENERGY TORNTPOWER SUZLON IREDA",
+    "Cement & building": "ULTRACEMCO GRASIM SHREECEM AMBUJACEM ACC DALBHARAT ASIANPAINT BERGEPAINT PIDILITIND",
+    "Infra & capital goods": "LT ADANIENT ADANIPORTS SIEMENS ABB BEL HAL BHEL CGPOWER RVNL IRCTC CUMMINSIND POLYCAB HAVELLS DIXON",
+    "Telecom": "BHARTIARTL IDEA INDUSTOWER TATACOMM",
+    "Consumer & retail": "TITAN TRENT DMART ZOMATO ETERNAL NYKAA PAGEIND SWIGGY",
+}
+_KNOWN = {s: sec for sec, names in KNOWN.items() for s in names.split()}
+# Yahoo's English names → simpler words
+RENAME = {"Financial Services": "Finance", "Technology": "IT", "Energy": "Oil & gas", "Consumer Cyclical": "Consumer & retail",
+          "Consumer Defensive": "FMCG", "Healthcare": "Pharma & health", "Basic Materials": "Metals & materials",
+          "Industrials": "Infra & capital goods", "Utilities": "Power", "Communication Services": "Telecom & media",
+          "Real Estate": "Real estate"}
+_cache: dict[str, tuple[float, str]] = {}
+
+
+async def sector_of(source, sym: str) -> str:
+    base = sym.rsplit(".", 1)[0].upper()
+    hit = _cache.get(sym)
+    if hit and time.time() - hit[0] < 7 * 86400:
+        return hit[1]
+    sec = ""
+    try:
+        p = await source.profile(sym)
+        ind = (p or {}).get("industry", "")
+        sec = (p or {}).get("sector", "")
+        if "Bank" in ind:
+            sec = "Banks"
+        else:
+            sec = RENAME.get(sec, sec)
+    except Exception:  # noqa: BLE001
+        sec = ""
+    sec = sec or _KNOWN.get(base, "Other")
+    _cache[sym] = (time.time(), sec)
+    return sec
+
+
+async def breakdown(source, holdings: dict, quotes: dict) -> list[tuple[str, float, float, list]]:
+    """[(sector, value, share%, [symbols])] biggest first."""
+    by: dict[str, list] = {}
+    total = 0.0
+    for sym, h in holdings.items():
+        q = quotes.get(sym)
+        v = h["qty"] * (q.price if q else h["avg"])
+        total += v
+        sec = await sector_of(source, sym)
+        by.setdefault(sec, [0.0, []])
+        by[sec][0] += v
+        by[sec][1].append(sym)
+    out = [(s, v, (v / total * 100) if total else 0, syms) for s, (v, syms) in by.items()]
+    return sorted(out, key=lambda r: -r[1])

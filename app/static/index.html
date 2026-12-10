@@ -72,6 +72,7 @@
   .empty { color: var(--muted); padding: 18px 4px; text-align: center; }
 
   form.add { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  form.add select { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); }
   form.add input { flex: 1; min-width: 90px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); }
   button.btn { padding: 8px 14px; border: 0; border-radius: 8px; background: var(--accent); color: white; font-weight: 600; cursor: pointer; }
   button.btn.ghost { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
@@ -175,6 +176,26 @@
         <input name="price" type="number" step="any" min="0" placeholder="Buy price (optional)">
         <button class="btn">Add</button>
       </form>
+    </section>
+
+    <section class="card" id="plans-card">
+      <h2>Stop loss &amp; targets <small>alerts come on Telegram</small></h2>
+      <div class="scroll-x">
+      <table>
+        <thead><tr><th>Stock</th><th>Now</th><th>Levels</th><th></th></tr></thead>
+        <tbody id="plans"></tbody>
+      </table>
+      </div>
+      <form class="add" id="plan-form">
+        <input name="symbol" placeholder="Symbol (e.g. INFY)" required>
+        <select name="kind">
+          <option value="sl">🛑 Stop loss</option><option value="target">🎯 Target</option>
+          <option value="buy">🛒 Buy at</option><option value="trail">🪜 Trailing stop %</option>
+        </select>
+        <input name="value" placeholder="Price, or 5%" required>
+        <button class="btn">Set</button>
+      </form>
+      <div class="fine">Alerts only: nothing is bought or sold for you.</div>
     </section>
 
     <section class="card">
@@ -283,6 +304,16 @@ function render(s) {
       <td><button class="x" data-del-watch="${esc(sym)}" title="Remove">×</button></td>
     </tr>`; }).join("") : `<tr><td colspan="6" class="empty">Search a stock and press Watch to add it here.</td></tr>`;
 
+  // stop loss & targets
+  const pl = s.plans || {}, names = { buy: "🛒 Buy at", sl: "🛑 Stop loss", target: "🎯 Target" };
+  const ps = Object.keys(pl).sort();
+  $("plans").innerHTML = ps.length ? ps.map((sym) => { const v = pl[sym], w = q[sym], now = w ? w.price : null;
+    const lv = ["buy", "sl", "target"].filter((k) => v[k] != null).map((k) => `<div>${k === "sl" && v.trail ? "🪜 Trailing stop" : names[k]} <b class="num">${fmt(v[k], 0)}</b>${now ? ` <span class="muted num">(${sgn((v[k] / now - 1) * 100).replace(/\.\d+$/, "")}%)</span>` : ""}${v[k + "_hit"] ? ' <span class="pill up">reached</span>' : ""}</div>`).join("");
+    return `<tr class="row" data-sym="${esc(sym)}"><td><div class="sym">${esc(w?.label || sym.replace(/\.NS$/, ""))}</div></td>
+      <td class="num">${now ? fmt(now) : "—"}</td><td style="font-size:13px">${lv}</td>
+      <td><button class="x" data-del-plan="${esc(sym)}" title="Remove">×</button></td></tr>`; }).join("")
+    : `<tr><td colspan="4" class="empty">None yet. Set one below, or from a stock's details.</td></tr>`;
+
   renderTape();
   if (selected) renderDetail();
   for (const sym in q) prevPrice[sym] = q[sym].price;
@@ -349,8 +380,32 @@ function renderDetail() {
     <div class="actions">
       <button class="btn ghost" data-toggle-watch="${esc(selected)}">${inWatch ? "✓ Watching" : "+ Watch"}</button>
       <button class="btn" data-prefill="${esc(selected)}">+ Add to holdings</button>
+      <button class="btn ghost" data-plan="${esc(selected)}" data-kind="${holding ? "sl" : "buy"}">${holding ? "🛑 Stop loss" : "🛒 Buy at"}</button>
+      ${holding ? `<button class="btn ghost" data-plan="${esc(selected)}" data-kind="target">🎯 Target</button>` : ""}
     </div>
+    ${holding ? takeHomeHtml(selected) : ""}
     <div class="advice" id="advice">${adviceHtml(selected)}</div>`;
+}
+
+const takeCache = {};
+function takeHomeHtml(sym) {
+  const t = takeCache[sym];
+  if (!t || Date.now() - t.at > 60000) { if (!t || !t.loading) loadTakeHome(sym); }
+  const r = t && t.data;
+  if (!r) return `<div class="advice muted">Working out what you'd take home if you sold…</div>`;
+  const R = (x) => "₹" + Number(Math.abs(x)).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+  return `<div class="advice"><b>💸 If you sell all ${fmt(r.qty, 0)} now</b>
+    <div class="grid num" style="margin-top:6px">
+      <div><span>Sale value</span>${R(r.value)}</div><div><span>Profit before costs</span><b class="${cls(r.gross)}">${r.gross < 0 ? "-" : "+"}${R(r.gross)}</b></div>
+      <div><span>${esc(r.broker_name)} + govt charges</span>-${R(r.charges.total)}</div><div><span>Tax (est.)</span>-${R(r.tax)}</div>
+      <div><span>Real ${r.net >= 0 ? "profit" : "loss"}</span><b class="${cls(r.net)}">${R(r.net)}</b></div><div><span>Reaches your account</span>${R(r.cash)}</div>
+    </div><div class="fine">${r.charges.source === "broker" ? "Charges from your broker's own calculator." : "Charges from your broker's published rates."} Change broker with /mybroker in Telegram.</div></div>`;
+}
+async function loadTakeHome(sym) {
+  takeCache[sym] = Object.assign(takeCache[sym] || {}, { loading: true, at: Date.now() });
+  try { takeCache[sym] = { data: await api("/api/takehome/" + encodeURIComponent(sym)), at: Date.now() }; }
+  catch { takeCache[sym] = { data: null, at: Date.now() }; }
+  if (selected === sym) renderDetail();
 }
 
 const adviceCache = {};
@@ -447,6 +502,10 @@ document.addEventListener("click", (e) => { if (!e.target.closest(".search")) $(
 document.addEventListener("click", async (e) => {
   const adv = e.target.closest("[data-advice]");
   if (adv) return loadAdvice(adv.dataset.advice);
+  const pb = e.target.closest("[data-plan]");
+  if (pb) { const f = $("plan-form"); f.elements.symbol.value = pb.dataset.plan.replace(/\.NS$/, ""); f.elements.kind.value = pb.dataset.kind; f.elements.value.value = ""; f.elements.value.focus(); f.scrollIntoView({ behavior: "smooth", block: "center" }); return; }
+  const dp = e.target.closest("[data-del-plan]");
+  if (dp) { e.stopPropagation(); await api("/api/plans/" + encodeURIComponent(dp.dataset.delPlan), { method: "DELETE" }); return; }
   const t = e.target.closest("[data-pick],[data-del-holding],[data-del-watch],[data-toggle-watch],[data-prefill],[data-sym]");
   if (!t) return;
   if (t.dataset.pick) { $("results").style.display = "none"; $("q").value = ""; return select(t.dataset.pick); }
@@ -468,6 +527,18 @@ $("add-form").addEventListener("submit", async (e) => {
   } catch (err) { const b = $("banner"); b.style.display = "block"; b.textContent = "Couldn't add: " + err.message; setTimeout(() => b.style.display = "none", 4000); }
 });
 
+$("plan-form").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const f = e.target, b = $("banner");
+  try {
+    const r = await api("/api/plans", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ symbol: f.elements.symbol.value, kind: f.elements.kind.value, value: f.elements.value.value }) });
+    f.elements.value.value = "";
+    b.style.display = "block"; b.style.background = ""; b.textContent = "Saved: you'll get a Telegram message at ₹" + fmt(r.level, 0) + ".";
+  } catch (err) { b.style.display = "block"; b.textContent = "Couldn't save: " + err.message; }
+  setTimeout(() => b.style.display = "none", 4000);
+});
+
 // ---------------- demo mode (used when the page isn't served by the StockPulse app) ----------------
 function startDemo() {
   if (demo) return;
@@ -477,6 +548,7 @@ function startDemo() {
     "ITC.NS": ["ITC", 470], "TATAMOTORS.NS": ["Tata Motors", 760], "BHARTIARTL.NS": ["Bharti Airtel", 1640] };
   const Q = {}, holdings = { "RELIANCE.NS": { qty: 20, avg: 1215 }, "INFY.NS": { qty: 15, avg: 1680 }, "HDFCBANK.NS": { qty: 12, avg: 1650 }, "ITC.NS": { qty: 60, avg: 455 } };
   const watchlist = ["^NSEI", "^BSESN", "^NSEBANK", "TCS.NS", "SBIN.NS"];
+  const plans = { "INFY.NS": { sl: 1530, target: 1800 } };
   const label = (s) => B[s] && s.startsWith("^") ? B[s][0] : s.replace(/\.(NS|BO)$/, "");
   const mk = (s) => { const [name, p] = B[s] || [s.replace(/\.NS$/, ""), 500 + Math.random() * 2000]; const prev = p * (0.975 + Math.random() * 0.05);
     const ath = Math.max(p, prev) * (1 + Math.random() * 0.25);
@@ -489,7 +561,7 @@ function startDemo() {
       q.volume += Math.floor(Math.random() * 4000); q.change = +(q.price - q.prev_close).toFixed(2); q.change_pct = +(q.change / q.prev_close * 100).toFixed(2); q.market_time = Date.now() / 1000; }
     let inv = 0, cur = 0, day = 0; const rows = Object.entries(holdings).map(([s, h]) => { const q = Q[s]; const i = h.qty * h.avg, c = h.qty * q.price, d = h.qty * q.change; inv += i; cur += c; day += d;
       return { symbol: s, name: q.name, qty: h.qty, avg: h.avg, ltp: q.price, high: q.high, high_time: q.high_time, ath: q.ath, from_ath_pct: q.from_ath_pct, invested: i, current: c, pnl: c - i, pnl_pct: (c - i) / i * 100, day_change: d, day_pct: q.change_pct }; }).sort((a, b) => b.current - a.current);
-    render({ ts: Date.now() / 1000, source: "demo", interval: 1, quotes: JSON.parse(JSON.stringify(Q)), watchlist: [...watchlist], indices: ["^NSEI", "^BSESN", "^NSEBANK"],
+    render({ ts: Date.now() / 1000, source: "demo", interval: 1, quotes: JSON.parse(JSON.stringify(Q)), watchlist: [...watchlist], indices: ["^NSEI", "^BSESN", "^NSEBANK"], plans: JSON.parse(JSON.stringify(plans)),
       portfolio: { rows, invested: inv, current: cur, pnl: cur - inv, pnl_pct: inv ? (cur - inv) / inv * 100 : 0, day_change: day, day_pct: (cur - day) ? day / (cur - day) * 100 : 0 } });
   };
   const headlines = ["reports quarterly results ahead of estimates", "shares in focus after block deal", "brokerage raises target price", "announces new expansion plan", "board approves dividend", "stock hits 52-week high in intraday trade"];
@@ -507,6 +579,14 @@ function startDemo() {
       return syms.flatMap((s, i) => headlines.slice(0, sel ? 6 : 2).map((h, j) => ({ symbol: s, label: label(s), title: (Q[s]?.name || s) + " " + headlines[(i + j) % headlines.length], link: "#", source: "Demo news", ts: Date.now() / 1000 - (i * 2 + j) * 2400 }))).sort((a, b) => b.ts - a.ts); }
     if (u.pathname === "/api/holdings" && m === "POST") { const b = JSON.parse(opts.body); const s = norm(b.symbol); if (!Q[s]) mk(s); const h = holdings[s] || { qty: 0, avg: 0 }; const price = b.price || Q[s].price; h.avg = (h.qty * h.avg + b.qty * price) / (h.qty + b.qty); h.qty += b.qty; holdings[s] = h; tick(); return { ok: true }; }
     if (u.pathname.startsWith("/api/holdings/") && m === "DELETE") { delete holdings[norm(seg)]; tick(); return { ok: true }; }
+    if (u.pathname === "/api/plans" && m === "POST") { const b = JSON.parse(opts.body); const s = norm(b.symbol); if (!Q[s]) mk(s); const v = String(b.value).trim(), now = Q[s].price;
+      const lv = v.endsWith("%") ? now * (1 + (b.kind === "target" ? 1 : -1) * parseFloat(v) / 100) : +v; if (!(lv > 0)) throw new Error("I couldn't read that price.");
+      if ((b.kind === "sl" || b.kind === "buy") && lv >= now) throw new Error("It must be below today's price (" + fmt(now, 0) + ")."); if (b.kind === "target" && lv <= now) throw new Error("A target must be above today's price.");
+      plans[s] = plans[s] || {}; plans[s][b.kind === "trail" ? "sl" : b.kind] = +lv.toFixed(2); if (b.kind === "trail") plans[s].trail = parseFloat(v); tick(); return { ok: true, level: lv }; }
+    if (u.pathname.startsWith("/api/plans/") && m === "DELETE") { delete plans[norm(seg)]; tick(); return { ok: true }; }
+    if (u.pathname.startsWith("/api/takehome/")) { const s = norm(seg), h = holdings[s], p = Q[s].price, value = h.qty * p, gross = value - h.qty * h.avg;
+      const ch = { total: Math.round(value * 0.001) + value * 0.00004 + 15.34, source: "estimate" }, tax = Math.max(0, gross - ch.total) * 0.208;
+      return { qty: h.qty, value, gross, charges: ch, tax, net: gross - ch.total - tax, cash: value - ch.total, broker_name: "Zerodha" }; }
     if (u.pathname.startsWith("/api/watchlist/")) { const s = norm(seg); if (m === "POST") { if (!Q[s]) mk(s); if (!watchlist.includes(s)) watchlist.push(s); } else { const i = watchlist.indexOf(s); if (i >= 0) watchlist.splice(i, 1); } tick(); return { ok: true }; }
     return {};
   } };

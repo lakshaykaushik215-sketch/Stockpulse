@@ -165,6 +165,20 @@ class Angel(Base):
     async def fetch_quotes(self, symbols, names=None):
         return await self.c.fetch_quotes(symbols, names)
 
+    async def sell_charges(self, sym, qty, price):
+        """Angel One's brokerage calculator (estimateCharges). Total without the DP charge."""
+        tok = await self.c.token_for(sym)
+        if not tok:
+            return None
+        body = {"orders": [{"product_type": "DELIVERY", "transaction_type": "SELL", "quantity": str(int(qty)),
+                            "price": str(int(round(price))), "exchange": tok[0],
+                            "symbol_name": sym.rsplit(".", 1)[0], "token": str(tok[1])}]}
+        d = await self.c._post("/rest/secure/angelbroking/brokerage/v1/estimateCharges", body)
+        try:
+            return float(d["data"]["summary"]["total_charges"])
+        except (TypeError, KeyError, ValueError):
+            return None
+
     def health(self):
         return self.c.health()
 
@@ -246,6 +260,21 @@ class Zerodha(Base):
                 out.append({"symbol": yahoo_symbol(h.get("tradingsymbol"), h.get("exchange")), "qty": qty,
                             "avg": _num(h.get("average_price")), "isin": h.get("isin") or ""})
         return out
+
+    async def sell_charges(self, sym, qty, price):
+        """Kite's virtual contract note (/charges/orders). Total without the DP charge."""
+        key = self._key(sym)
+        if not key or not self.logged_in():
+            return None
+        exch, ts = key.split(":", 1)
+        order = {"order_id": "1", "exchange": exch, "tradingsymbol": ts, "transaction_type": "SELL",
+                 "variety": "regular", "product": "CNC", "order_type": "MARKET", "quantity": int(qty),
+                 "average_price": float(price)}
+        r = await self.client.post(self.ROOT + "/charges/orders", headers=self.headers(), json=[order])
+        d = r.json()
+        if d.get("status") != "success" or not d.get("data"):
+            return None
+        return float(d["data"][0]["charges"]["total"])
 
     def _key(self, sym):
         if sym in self.INDEX:
@@ -363,6 +392,22 @@ class Upstox(Base):
             log.info("Upstox: loaded %d NSE symbols", len(Upstox._instruments))
         except Exception as e:  # noqa: BLE001
             log.warning("Upstox instrument list failed: %s", e)
+
+    async def sell_charges(self, sym, qty, price):
+        """Upstox's brokerage API (/v2/charges/brokerage). Total without the DP charge."""
+        key = self._key(sym)
+        if not key:
+            await self._load_instruments()
+            key = self._key(sym)
+        if not key:
+            return None
+        d, _ = await self._get("/v2/charges/brokerage", {"instrument_token": key, "quantity": int(qty),
+                                                          "product": "D", "transaction_type": "SELL",
+                                                          "price": round(float(price), 2)})
+        try:
+            return float(d["data"]["charges"]["total"])
+        except (TypeError, KeyError, ValueError):
+            return None
 
     def _key(self, sym):
         if sym in self.INDEX:

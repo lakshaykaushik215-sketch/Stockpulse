@@ -283,6 +283,20 @@ class YahooSource(PriceSource):
                 "revenue_growth": raw("financialData", "revenueGrowth"),
                 "earnings_growth": raw("financialData", "earningsGrowth")}
 
+    async def profile(self, symbol):
+        crumb = await self._get_crumb()
+        params = {"modules": "assetProfile"}
+        if crumb:
+            params["crumb"] = crumb
+        try:
+            r = await self.client.get(f"{self.host}/v10/finance/quoteSummary/{symbol}", params=params)
+            res = ((r.json().get("quoteSummary") or {}).get("result") or [{}])[0]
+            ap = res.get("assetProfile") or {}
+            return {"sector": ap.get("sector") or "", "industry": ap.get("industry") or ""}
+        except Exception as e:  # noqa: BLE001
+            log.debug("profile %s: %s", symbol, e)
+            return {}
+
     async def events(self, symbol):
         """Upcoming results / dividend dates, plus splits and dividends of the last 2 years.
         Yahoo shows bonus issues as splits (a 1:1 bonus is a 2-for-1 split)."""

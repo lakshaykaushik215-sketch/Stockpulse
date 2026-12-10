@@ -38,6 +38,10 @@ class PriceSource:
         """Analyst data: rec_key, rec_mean (1 strong buy .. 5 sell), target, analysts, pe, high52, low52."""
         return {}
 
+    async def profile(self, symbol: str) -> dict:
+        """{"sector": ..., "industry": ...}"""
+        return {}
+
     async def records(self, symbol: str) -> dict:
         """{"ath": all-time high, "ath_date": unix ts, "high52": 52-week high}"""
         return {}

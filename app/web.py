@@ -20,6 +20,12 @@ from .store import Store, portfolio_summary
 STATIC = Path(__file__).parent / "static"
 
 
+class Level(BaseModel):
+    symbol: str
+    kind: str
+    value: str
+
+
 class Holding(BaseModel):
     symbol: str
     qty: float
@@ -101,7 +107,8 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "interval": engine.interval, "cycle_ms": engine.last_cycle_ms,
                 "health": engine.health(),
                 "quotes": quotes, "portfolio": portfolio_summary(store, engine.quotes),
-                "watchlist": store.watchlist, "indices": list(config.INDICES)}
+                "watchlist": store.watchlist, "indices": list(config.INDICES),
+                "plans": store.data.get("plans") or {}}
 
     @app.get("/")
     async def index():
@@ -165,6 +172,49 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
             raise HTTPException(404, "Symbol not found")
         store.watch(sym)
         return {"ok": True}
+
+    @app.post("/api/plans")
+    async def set_level(lv: Level):
+        from . import levels
+        sym = normalize_symbol(lv.symbol)
+        q = await engine.get(sym)
+        if not q:
+            raise HTTPException(404, "Symbol not found")
+        level, err = levels.apply(store.data.setdefault("plans", {}), sym, lv.kind, lv.value, q.price)
+        if err:
+            raise HTTPException(400, err)
+        store.save()
+        return {"ok": True, "symbol": sym, "level": level}
+
+    @app.delete("/api/plans/{raw}")
+    async def del_level(raw: str, kind: str = "all"):
+        from . import levels
+        ok = levels.clear(store.data.setdefault("plans", {}), normalize_symbol(raw), kind)
+        store.save()
+        return {"ok": ok}
+
+    @app.get("/api/takehome/{raw}")
+    async def api_takehome(raw: str):
+        from . import charges
+        sym = normalize_symbol(raw)
+        q = await engine.get(sym)
+        if not q or sym not in store.holdings:
+            raise HTTPException(404, "Not in your holdings")
+        b = store.settings.get("broker")
+        pool = getattr(engine, "brokers", None)
+        client = None
+        if pool:
+            if not b:
+                b = (pool.creds_for(store.uid) or {}).get("broker")
+            try:
+                client = pool.client_for(store.uid)
+            except Exception:  # noqa: BLE001
+                client = None
+        b = charges.broker_key(b)
+        if client is not None and getattr(client, "broker", "") != b:
+            client = None
+        r = await charges.take_home(store, sym, q.price, None, b, client)
+        return r | {"broker_name": charges.name_of(b)}
 
     @app.delete("/api/watchlist/{raw}")
     async def del_watch(raw: str):
