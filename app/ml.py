@@ -292,15 +292,84 @@ def evaluate(close, volume=None, seeds=(0, 1)) -> dict:
     out = {"ok": True, "models": results, "best": best, "trusted": trusted, "baseline": round(base_acc, 4),
            "test_days": int(n_test), "train_days": int(tr_end), "horizon": HORIZON,
            "needed_edge": round(need, 4)}
+    # retrain the winner on everything up to today for the live call (also kept when not
+    # trusted, so its track record builds up and shows whether it should be)
+    mu2 = X.reshape(-1, X.shape[2]).mean(0)
+    sd2 = X.reshape(-1, X.shape[2]).std(0) + 1e-9
+    Xa = (X - mu2) / sd2
+    lat = ((latest - mu2) / sd2)[None]
+    prob = float(np.mean([train(best, Xa, y, seed=s).predict(lat)[0] for s in seeds]))
+    out["call_prob"] = round(prob, 3)
     if trusted:
-        # retrain the winner on everything up to today for the live call
-        mu2 = X.reshape(-1, X.shape[2]).mean(0)
-        sd2 = X.reshape(-1, X.shape[2]).std(0) + 1e-9
-        Xa = (X - mu2) / sd2
-        lat = ((latest - mu2) / sd2)[None]
-        prob = float(np.mean([train(best, Xa, y, seed=s).predict(lat)[0] for s in seeds]))
         out["prob_up"] = round(prob, 3)
     return out
+
+
+# ------------------------------------------------------------------ live track record
+_store = None          # set by attach(): predictions live in store.root["ai_log"]
+
+
+def attach(store):
+    global _store
+    _store = store
+
+
+def _log() -> dict:
+    if _store is None:
+        return {}
+    return _store.root.setdefault("ai_log", {})
+
+
+def record(symbol: str, days: list, res: dict) -> bool:
+    """Check old predictions against what really happened, then save today's.
+    Each entry: [base_time, base_close, prob_up %, model, trusted 0/1, outcome (1 right / 0 wrong / None)]."""
+    if _store is None or not days:
+        return False
+    log_ = _log().setdefault(symbol, [])
+    ts = [int(d[0]) for d in days]
+    closes = [d[1] for d in days]
+    changed = False
+    for e in log_:
+        if e[5] is not None:
+            continue
+        try:
+            i = ts.index(e[0])
+        except ValueError:
+            i = next((k for k, t in enumerate(ts) if t >= e[0]), None)
+            if i is None:
+                continue
+        if i + HORIZON < len(closes):
+            went_up = closes[i + HORIZON] > closes[i]
+            e[5] = 1 if (e[2] >= 50) == went_up else 0
+            changed = True
+    if res.get("ok") and res.get("call_prob") is not None and len(days) > 1:
+        base = len(days) - 1          # the call is about 5 trading days after the newest day used
+        if not log_ or log_[-1][0] != ts[base]:
+            log_.append([ts[base], round(closes[base], 2), round(res["call_prob"] * 100), res["best"],
+                         1 if res.get("trusted") else 0, None])
+            del log_[:-120]
+            changed = True
+    return changed
+
+
+def track(symbol: str | None = None, trusted_only: bool = False) -> tuple[int, int]:
+    """(right, checked) for one stock, or across every stock when symbol is None."""
+    logs = [_log().get(symbol, [])] if symbol else list(_log().values())
+    right = total = 0
+    for lg in logs:
+        for e in lg[-50:] if symbol else lg:
+            if e[5] is None or (trusted_only and not e[4]):
+                continue
+            total += 1
+            right += e[5]
+    return right, total
+
+
+def track_text(symbol: str) -> str:
+    right, total = track(symbol)
+    if total < 5:
+        return "track record is still building (each call is checked 5 trading days later)"
+    return f"right {right} of the last {total} times on this stock ({round(right / total * 100)}%)"
 
 
 # ------------------------------------------------------------------ cache + background runs
@@ -347,6 +416,11 @@ async def run_for(source, symbol: str) -> dict:
                 log.info("AI models %s: best %s (%s) in %.0fs", symbol, res.get("best"),
                          res.get("models", {}).get(res.get("best"), {}).get("accuracy"), res["seconds"])
             _results[symbol] = (_today(), res)
+            try:
+                if record(symbol, [d for d in days if d[1]], res) and _store is not None:
+                    _store.save()
+            except Exception:  # noqa: BLE001
+                log.exception("AI track record %s", symbol)
             return res
     task = asyncio.create_task(job())
     _running[symbol] = task

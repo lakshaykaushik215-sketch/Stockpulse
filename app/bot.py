@@ -59,6 +59,9 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /sell INFY 5 1650 — record a sale (price optional; date optional at the end)
 /pnl — booked profit, short/long-term split and estimated tax this financial year
 /trades — your past sells · /buydate INFY 2024-03-15 — set a buy date
+/mf — mutual funds (add yours, see value and profit). ETFs like NIFTYBEES work like stocks
+/events — results dates, dividends, bonus issues and splits for your stocks
+/growth — chart of your portfolio vs the Nifty 50
 /import — add many stocks at once (paste a list or send your broker's holdings file)
 /portfolio — holdings, P&amp;L and today's change
 /live portfolio — portfolio that keeps updating
@@ -88,6 +91,18 @@ You also get a morning brief at 8:50 AM on trading days, and a message if the vi
 You also get automatic alerts when a holding moves sharply, when a price alert hits, and when fresh news appears for your holdings.
 
 Your portfolio is private: other people using this bot can't see it."""
+
+
+MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["📈 Market", "📰 News"], ["🔍 Find stock", "➕ Add stock"],
+             ["📅 Events", "📉 Growth"], ["🔔 Alerts", "⚙️ More"]]
+MENU_ACTIONS = {"📊 Portfolio": "/portfolio", "💡 Advice": "/advice", "📈 Market": "/market", "📰 News": "/news",
+                "🔍 Find stock": "ask:find", "➕ Add stock": "ask:add", "📅 Events": "/events",
+                "📉 Growth": "/growth", "🔔 Alerts": "/alerts", "⚙️ More": "/more"}
+ASK_PROMPTS = {
+    "find": ("🔍 Type a stock name or symbol, like <code>Reliance</code> or <code>TCS</code>", "/p "),
+    "add": ("➕ Send the stock, quantity and buy price, like <code>INFY 10 1500</code>.\n"
+            "Several at once: one per line. A mutual fund: <code>/mf add</code>", "/import\n"),
+}
 
 
 def rupees(x: float) -> str:
@@ -139,7 +154,9 @@ class Bot:
             log.warning("telegram %s failed: %s", method, e)
             return None
 
-    async def send(self, chat_id: int, text: str, buttons: list | None = None):
+    async def send(self, chat_id: int, text: str, buttons: list | None = None, menu: bool = False):
+        """buttons: [(label, data), ...] for one row, or [[...], [...]] for several rows.
+        data starting with "/" runs that command when tapped. menu=True shows the main menu keyboard."""
         # Telegram caps messages at 4096 characters: split on line breaks if needed
         chunks, cur = [], ""
         for line in text.split("\n"):
@@ -153,7 +170,12 @@ class Bot:
         for i, c in enumerate(chunks):
             extra = {}
             if buttons and i == len(chunks) - 1:
-                extra["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in buttons]]}
+                rows = buttons if isinstance(buttons[0], list) else [buttons]
+                extra["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d[:64]} for t, d in row]
+                                                             for row in rows if row]}
+            elif menu and i == len(chunks) - 1:
+                extra["reply_markup"] = {"keyboard": [[{"text": t} for t in row] for row in MENU_ROWS],
+                                         "resize_keyboard": True, "is_persistent": True}
             result = await self.call("sendMessage", chat_id=chat_id, text=c, parse_mode="HTML",
                                      disable_web_page_preview=True, **extra)
         return result
@@ -210,7 +232,8 @@ class Bot:
                 ("portfolio", "Holdings and P&L"), ("market", "Indices and movers"),
                 ("news", "News for your stocks"), ("buy", "Add holding: /buy INFY 10 1540"),
                 ("sell", "Record a sale"), ("pnl", "Profit and tax this year"), ("trades", "Past sells"), ("import", "Add many stocks at once"),
-                ("advice", "Buy, hold or sell?"), ("why", "Reasoning behind a view"), ("aimodels", "AI model test results"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
+                ("menu", "Show the button menu"), ("events", "Results, dividends, splits"), ("growth", "Growth chart vs Nifty"),
+                ("mf", "Mutual funds"), ("advice", "Buy, hold or sell?"), ("why", "Reasoning behind a view"), ("aimodels", "AI model test results"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
                 ("highalert", "When to alert on new highs"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
                 ("watchlist", "Show watchlist"), ("alert", "Price alert"),
                 ("alerts", "List alerts"), ("search", "Find a symbol"), ("web", "Open the live dashboard"),
@@ -234,8 +257,11 @@ class Bot:
                     cid = ((cq.get("message") or {}).get("chat") or {}).get("id")
                     asyncio.create_task(self.call("answerCallbackQuery", callback_query_id=cq["id"]))
                     data = cq.get("data") or ""
-                    if cid and self.store.is_member(cid) and data.startswith("why:"):
-                        asyncio.create_task(self._as(cid, self.handle(cid, "/why " + data[4:])))
+                    if cid and self.store.is_member(cid):
+                        if data.startswith("why:"):
+                            data = "/why " + data[4:]
+                        if data.startswith("/"):
+                            asyncio.create_task(self._as(cid, self.handle(cid, data)))
                     continue
                 msg = u.get("message") or {}
                 text = (msg.get("text") or msg.get("caption") or "").strip()
@@ -265,7 +291,21 @@ class Bot:
     # ---------- commands ----------
     async def handle(self, chat_id: int, text: str, msg_id: int | None = None):
         self.store.use(chat_id)
-        if chat_id in self.convo and not text.startswith("/"):
+        if text in MENU_ACTIONS:                  # a tap on the menu keyboard
+            self.convo.pop(chat_id, None)
+            action = MENU_ACTIONS[text]
+            if action.startswith("ask:"):
+                prompt, prefix = ASK_PROMPTS[action[4:]]
+                self.convo[chat_id] = {"step": "ask", "prefix": prefix}
+                return await self.send(chat_id, prompt)
+            text = action
+        st = self.convo.get(chat_id)
+        if st and st.get("step") == "ask" and not text.startswith("/"):
+            self.convo.pop(chat_id, None)
+            text = st["prefix"] + text
+            if text.startswith("/import\n"):
+                return await self.c_import(chat_id, [], text=text.split("\n", 1)[1])
+        elif chat_id in self.convo and not text.startswith("/"):
             return await self.connect_step(chat_id, text, msg_id)
         if text.lower().startswith("/start ") and self.store.is_member(chat_id):
             text = "/start"
@@ -291,7 +331,10 @@ class Bot:
                 "/advice": self.c_advice, "/signal": self.c_advice, "/analyse": self.c_advice,
                 "/analyze": self.c_advice, "/brief": self.c_brief, "/aimodels": self.c_aimodels, "/ai": self.c_aimodels,
                 "/why": self.c_why, "/reason": self.c_why, "/reasoning": self.c_why,
+                "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
+                "/mf": self.c_mf, "/funds": self.c_mf,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
+                "/menu": self.c_menu, "/more": self.c_more, "/askalert": self.c_askalert,
                 "/status": self.c_status, "/connect": self.c_connect, "/link": self.c_connect, "/broker": self.c_connect,
                 "/linkangel": self.c_connect, "/disconnect": self.c_disconnect, "/unlinkangel": self.c_disconnect,
                 "/sync": self.c_sync, "/login": self.c_login,
@@ -462,7 +505,9 @@ class Bot:
         if ai.get("trusted") and ai.get("prob_up") is not None:
             p = ai["prob_up"]
             d = "go up" if p >= 0.55 else "go down" if p <= 0.45 else "move sideways"
-            lines.append(f"🤖 AI ({ai['best']}, best of 3 for this stock): expects it to {d} next week")
+            from . import ml
+            lines.append(f"🤖 AI ({ai['best']}, best of 3 for this stock): expects it to {d} next week. "
+                         f"So far it was {ml.track_text(a['symbol'])}")
         elif ai.get("ok"):
             lines.append("🤖 AI models: no reliable pattern for this stock, so they're left out")
         lines.append("\n<i>Not financial advice. Ranges are where the price usually stays, not a promise.</i>")
@@ -486,6 +531,9 @@ class Bot:
                 lines.append("<i>Risks:</i> " + html.escape("; ".join(c["risks"]), quote=False))
         lines.append("\n<b>📈 AI price models</b>")
         lines += ["• " + html.escape(x, quote=False) for x in a.get("ai_lines", [])]
+        from . import ml
+        lines.append("• Live track record: the best model's call each day is checked 5 trading days later. "
+                     f"On this stock it was {ml.track_text(a['symbol'])}")
         lines.append("\n<b>📊 The data</b>")
         lines += ["• " + html.escape(r, quote=False) for r in a["reasons"]] or ["• Not enough data yet"]
         if a["headlines"]:
@@ -518,7 +566,10 @@ class Bot:
             return await self.send(chat_id, "Send <code>/advice TCS</code> for any stock, or add your holdings "
                                             "(/import) to get a view on all of them.")
         await self.send(chat_id, f"🔎 Checking {len(self.store.holdings)} stocks, this takes a moment…")
-        await self.send(chat_id, await self.portfolio_advice("📋 Buy / hold / sell on your holdings"))
+        syms = list(self.store.holdings)[:12]
+        rows = [[(display_symbol(x)[:20], f"/advice {x}") for x in syms[i:i + 3]] for i in range(0, len(syms), 3)]
+        await self.send(chat_id, await self.portfolio_advice("📋 Buy / hold / sell on your holdings")
+                        + "\n\n👇 Tap a stock for its full answer", buttons=rows)
 
     async def c_why(self, chat_id, args):
         """The full technical reasoning behind /advice."""
@@ -538,6 +589,182 @@ class Bot:
                      "'Can go up to' is the nearest of the 52-week high and the analysts' target; "
                      "'careful below' is the lowest close of the last 20 days.")
         await self.send(chat_id, text)
+
+    # ---------- company events ----------
+    async def c_events(self, chat_id, args):
+        from . import events
+        if args:
+            sym, q = await self._resolve(chat_id, args)
+            if not q:
+                return
+            syms = [sym]
+        else:
+            syms = [x for x in self.store.holdings if not x.startswith("^")]
+        if not syms:
+            return await self.send(chat_id, "Add stocks first, or ask about one: <code>/events TCS</code>")
+        evs = await events.many(self.engine.source, syms)
+        items, past = [], []
+        for sym, ev in evs.items():
+            for msg in events.apply_splits(self.store, sym, ev):
+                await self.send(chat_id, msg)
+            for t, label in events.upcoming(ev):
+                items.append((t, f"{events.day(t)} · {label} · <b>{display_symbol(sym)}</b>"))
+            for ts, num, den in ev.get("splits") or []:
+                if time.time() - ts < 365 * 86400:
+                    past.append((ts, f"{events.day(ts)} {datetime.fromtimestamp(ts, IST).year} · ✂️ "
+                                     f"{events.bonus_word(num, den)} · <b>{display_symbol(sym)}</b>"))
+        lines = ["<b>📅 Coming up for your stocks</b>" if not args else f"<b>📅 Events: {display_symbol(syms[0])}</b>"]
+        lines += [t for _, t in sorted(items)] or ["Nothing announced for the next 2 months yet."]
+        if past:
+            lines.append("\n<b>Splits and bonus issues in the last year</b>")
+            lines += [t for _, t in sorted(past)]
+        lines.append("\nI'll remind you the day before results and ex-dividend dates. "
+                     "To get a dividend you must hold the shares <b>before</b> the ex-dividend date.\n"
+                     "<i>Dates come from Yahoo Finance and can change; companies confirm them on NSE/BSE.</i>")
+        await self.send(chat_id, "\n".join(lines))
+
+    async def event_reminders(self, sent: set):
+        """Each morning: adjust for splits/bonus, and remind about tomorrow's results / ex-dividend."""
+        from . import events
+        now = datetime.now(IST)
+        uid = self.store.uid
+        key = now.strftime(f"{uid} %Y-%m-%d events")
+        if key in sent or not (now.hour == 8 and 40 <= now.minute < 55) or not self.store.holdings:
+            return
+        sent.add(key)
+        syms = [x for x in self.store.holdings if not x.startswith("^")]
+        evs = await events.many(self.engine.source, syms)
+        out = []
+        for sym, ev in evs.items():
+            out += events.apply_splits(self.store, sym, ev)
+            for t, label in events.upcoming(ev, horizon_days=3):
+                days_left = (events.ist_date(t) - now.date()).days
+                if days_left not in (0, 1):
+                    continue
+                when = "today" if days_left == 0 else "tomorrow"
+                extra = ""
+                if "Ex-dividend" in label:
+                    extra = (" Hold the shares at the start of that day to get the dividend." if days_left == 0
+                             else " To get it you must own the shares by today's close.")
+                    amt = events.last_dividend(ev)
+                    if amt:
+                        extra += f" Last time it paid ₹{amt:g} per share (≈ {rupees(amt * self.store.holdings[sym]['qty'])} for you)."
+                out.append(f"{label} for <b>{display_symbol(sym)}</b> {when} ({events.day(t)}).{extra}")
+        if out:
+            await self.send(self.store.chat_id, "<b>📅 Heads-up</b>\n" + "\n".join(out))
+
+    # ---------- growth chart ----------
+    async def send_photo(self, chat_id, png: bytes, caption: str):
+        files = {"photo": ("growth.png", png, "image/png")}
+        data = {"chat_id": str(chat_id), "caption": caption[:1000], "parse_mode": "HTML"}
+        try:
+            r = await self.client.post(f"{self.api}/sendPhoto", data=data, files=files)
+            return r.json().get("result")
+        except Exception as e:  # noqa: BLE001
+            log.warning("sendPhoto failed: %s", e)
+            return None
+
+    async def total_value(self) -> tuple[float, float]:
+        from . import mf
+        s = portfolio_summary(self.store, self.engine.quotes)
+        value, invested = s["current"], s["invested"]
+        funds = self.store.data.get("mf") or {}
+        if funds:
+            sm = await mf.summary(funds)
+            value += sm["current"]
+            invested += sm["invested"]
+        return value, invested
+
+    async def c_growth(self, chat_id, args):
+        from . import growth
+        hist = [r for r in self.store.data.get("history") or [] if r[1]]
+        real = len(hist) >= 5
+        if real:
+            rows = hist[-250:]
+            title = "Your portfolio vs Nifty 50"
+        else:
+            if not self.store.holdings:
+                return await self.send(chat_id, "Add stocks first, then I can draw your growth chart.")
+            note = await self.send(chat_id, "📉 Drawing your chart…")
+            rows = await growth.backfill(self.engine.source, self.store.holdings, 90)
+            if note:
+                await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+            title = "Your current stocks vs Nifty 50, last 3 months"
+        if len(rows) < 2:
+            return await self.send(chat_id, "Not enough price history yet to draw a chart. Try again later.")
+        png = await asyncio.to_thread(growth.chart_png, rows, title)
+        cap = "<b>📉 " + title + "</b>\n" + "\n".join(growth.summary_lines(rows, real))
+        if not real:
+            cap += ("\n\n<i>This shows how the stocks you hold now moved. From today I save your real value every "
+                    "trading day, so in about a week this becomes your actual growth.</i>")
+        if not await self.send_photo(chat_id, png, cap):
+            await self.send(chat_id, cap)
+
+    async def growth_snapshot(self, sent: set):
+        from . import growth
+        now = datetime.now(IST)
+        key = now.strftime(f"{self.store.uid} %Y-%m-%d growth")
+        if key in sent or now.weekday() >= 5 or not (now.hour == 15 and 40 <= now.minute < 55):
+            return
+        if not (self.store.holdings or self.store.data.get("mf")) or not self.market_traded_today():
+            return
+        sent.add(key)
+        for sym in self.store.holdings:
+            await self.engine.get(sym)
+        value, invested = await self.total_value()
+        n = self.engine.quotes.get("^NSEI")
+        growth.snapshot(self.store, value, invested, n.price if n else None)
+        self.store.save()
+
+    # ---------- mutual funds ----------
+    async def c_mf(self, chat_id, args):
+        from . import mf
+        funds = self.store.data.setdefault("mf", {})
+        sub = args[0].lower() if args else ""
+        if sub == "add":
+            q = " ".join(args[1:]).strip()
+            if not q:
+                self.convo[chat_id] = {"step": "ask", "prefix": "/mf add "}
+                return await self.send(chat_id, "🏛 Type the fund's name, like <code>Parag Parikh Flexi Cap</code>")
+            if q.isdigit():
+                hits = [{"code": q, "name": (await mf.nav(q) or {}).get("name", q)}]
+            else:
+                hits = (await mf.search(q))[:6]
+            if not hits:
+                return await self.send(chat_id, "Couldn't find that fund. Try a shorter name, like <code>Parag Flexi</code>")
+            if len(hits) == 1:
+                return await self.c_mf(chat_id, ["pick", hits[0]["code"]])
+            rows = [[(h["name"][:60], f"/mf pick {h['code']}")] for h in hits]
+            return await self.send(chat_id, "Which one? (Direct and Growth plans are listed first)", buttons=rows)
+        if sub == "pick" and len(args) > 1:
+            code = args[1]
+            n = await mf.nav(code)
+            if not n:
+                return await self.send(chat_id, "Couldn't load that fund right now, try again later.")
+            self.convo[chat_id] = {"step": "ask", "prefix": f"/mf set {code} "}
+            return await self.send(chat_id, f"<b>{html.escape(n['name'])}</b>\nToday's NAV ₹{n['nav']:,.2f} ({n['date']})\n\n"
+                                            "Send <b>units</b> and your <b>average buy NAV</b>, like <code>120.5 65.30</code>\n"
+                                            "(both are on your fund statement or app)")
+        if sub == "set" and len(args) > 2:
+            code = args[1]
+            amounts = mf.parse_amounts(" ".join(args[2:]))
+            if not amounts:
+                return await self.send(chat_id, "Send two numbers: units and average buy NAV, like <code>120.5 65.30</code>")
+            n = await mf.nav(code)
+            funds[code] = {"name": (n or {}).get("name", code), "units": amounts[0], "avg": amounts[1]}
+            self.store.save()
+            return await self.send(chat_id, f"✅ Added {amounts[0]:g} units of <b>{html.escape(funds[code]['name'])}</b>. "
+                                            "See it in 📊 Portfolio.")
+        if sub in ("remove", "delete", "del") and len(args) > 1:
+            gone = funds.pop(args[1], None)
+            self.store.save()
+            return await self.send(chat_id, f"Removed {html.escape(gone['name'])}." if gone else "No such fund in your list.")
+        if not funds:
+            return await self.send(chat_id, "🏛 <b>Mutual funds</b>\nTrack your funds next to your stocks (prices are the daily NAV).",
+                                   buttons=[("➕ Add a fund", "/mf add")])
+        text = await self.mf_text()
+        rows = [[("➕ Add a fund", "/mf add")]] + [[(f"🗑 {f['name'][:40]}", f"/mf remove {c}")] for c, f in list(funds.items())[:8]]
+        await self.send(chat_id, text.strip() + "\n\n<i>NAVs update once a day, in the evening.</i>", buttons=rows)
 
     async def c_aimodels(self, chat_id, args):
         """Show how RNN, LSTM and GRU did in testing, per stock."""
@@ -568,14 +795,52 @@ class Bot:
             cells = " · ".join(("✅ " if k == r["best"] else "") + f"{k} {m[k]['accuracy'] * 100:.0f}%" for k in ml.MODELS)
             tail = (f" → using {r['best']}, {r['prob_up'] * 100:.0f}% chance up" if r.get("trusted")
                     else " → not trusted (didn't beat the guess)")
-            lines.append(f"<b>{display_symbol(s)}</b>: {cells} (guess {r['baseline'] * 100:.0f}%){tail}")
+            rt, tt = ml.track(s)
+            live = f"\n    live record: right {rt} of {tt}" if tt >= 5 else "\n    live record: building"
+            lines.append(f"<b>{display_symbol(s)}</b>: {cells} (guess {r['baseline'] * 100:.0f}%){tail}{live}")
         if len(syms) > 1:
             lines.append("\nBest model count: " + ", ".join(f"{k} {v}" for k, v in wins.items()))
+        ra, ta = ml.track()
+        rtr, ttr = ml.track(trusted_only=True)
+        if ta >= 5:
+            lines.append(f"\n📒 <b>Live track record, all stocks:</b> right {ra} of {ta} calls ({round(ra / ta * 100)}%)"
+                         + (f"; when trusted: {rtr} of {ttr} ({round(rtr / ttr * 100)}%)" if ttr >= 5 else ""))
+        else:
+            lines.append("\n📒 Live track record: each day's call is checked 5 trading days later, so the first "
+                         "results show up after about a week.")
         lines.append("\nℹ️ Only the best model for each stock is used, and only when it clearly beat a no-skill guess. "
                      "Stock prices are mostly noise, so 55-60% right is already good.")
         if llm.enabled():
             lines.append(f"\n🧠 Claude: on, model {html.escape(llm.model())}")
         await self.send(chat_id, "\n".join(lines))
+
+    async def save_ai_log(self):
+        """Keep the AI track record safe across restarts: a JSON file in the owner's chat."""
+        owners = self.owners()
+        log_ = self.store.root.get("ai_log")
+        if not owners or not log_:
+            return
+        body = json.dumps(log_, separators=(",", ":"))
+        if body == getattr(self, "_ai_log_sent", None):
+            return
+        files = {"document": ("stockpulse-ai-record.json", body.encode(), "application/json")}
+        data = {"chat_id": str(owners[0]), "disable_notification": "true",
+                "caption": "🤖 AI track record (kept for the bot, no need to open)"}
+        try:
+            r = await self.client.post(f"{self.api}/sendDocument", data=data, files=files)
+            msg = r.json().get("result")
+        except Exception as e:  # noqa: BLE001
+            log.warning("AI record upload failed: %s", e)
+            return
+        if not msg:
+            return
+        old = self.store.root.get("ai_log_msg")
+        self.store.root["ai_log_file"] = msg["document"]["file_id"]
+        self.store.root["ai_log_msg"] = msg["message_id"]
+        self._ai_log_sent = body
+        self.store.save(str(owners[0]))
+        if old:
+            await self.call("deleteMessage", chat_id=owners[0], message_id=old)
 
     async def ai_warmup(self):
         """Train the AI models for everyone's holdings once a day, one stock at a time."""
@@ -591,6 +856,7 @@ class Bot:
                     except Exception:  # noqa: BLE001
                         log.exception("AI warm-up %s", s)
                     await asyncio.sleep(5)
+            await self.save_ai_log()
             await asyncio.sleep(1800)
 
     async def portfolio_advice(self, title: str) -> str:
@@ -772,6 +1038,8 @@ class Bot:
                 with self.store.as_user(uid):
                     try:
                         await self.daily_broker_jobs(sent)
+                        await self.event_reminders(sent)
+                        await self.growth_snapshot(sent)
                         await self._schedule_user(sent)
                     except Exception:  # noqa: BLE001
                         log.exception("scheduler error")
@@ -826,7 +1094,32 @@ class Bot:
         await self.send(chat_id, "\n".join(lines))
 
     async def c_help(self, chat_id, args):
-        await self.send(chat_id, HELP)
+        await self.send(chat_id, HELP, menu=True)
+        await self.send(chat_id, "👇 Use the buttons below, no need to type commands. Or just type a stock name.",
+                        menu=True)
+
+    async def c_menu(self, chat_id, args):
+        await self.send(chat_id, "👇 Menu", menu=True)
+
+    async def c_more(self, chat_id, args):
+        rows = [[("🕒 Update times", "/updates"), ("⬆️ High alerts", "/highalert")],
+                [("📈 Big-move alert", "/movealert"), ("💰 Profit & tax", "/pnl")],
+                [("🧾 Past sells", "/trades"), ("📋 Add a list", "/import")],
+                [("🏦 Link broker", "/connect"), ("🔄 Sync broker", "/sync")],
+                [("🤖 AI models", "/aimodels"), ("🏛 Mutual funds", "/mf")],
+                [("🖥 Dashboard", "/web"), ("⏫ Day highs", "/highs")],
+                [("✅ Status", "/status"), ("❓ All commands", "/help")]]
+        if self.store.is_admin(chat_id):
+            rows.append([("🎟 Invite a friend", "/invite"), ("👥 Users", "/users")])
+        await self.send(chat_id, "<b>⚙️ More</b>", buttons=rows)
+
+    async def c_askalert(self, chat_id, args):
+        if not args:
+            return
+        sym = normalize_symbol(args[0])
+        self.convo[chat_id] = {"step": "ask", "prefix": f"/alert {sym} "}
+        await self.send(chat_id, f"🔔 Alert for <b>{html.escape(display_symbol(sym))}</b>: send the price, like "
+                                 "<code>above 3600</code> or <code>below 3300</code>")
 
     def quote_text(self, q) -> str:
         holding = self.store.holdings.get(q.symbol)
@@ -868,10 +1161,16 @@ class Bot:
             await self.send(chat_id, f"Couldn't find <b>{html.escape(args[0])}</b>. Try /search {html.escape(args[0])}")
         return sym, q
 
+    def stock_buttons(self, sym: str) -> list:
+        held = sym in self.store.holdings
+        return [[("💡 Buy/hold/sell?", f"/advice {sym}"), ("📰 News", f"/news {sym}")],
+                [("👁 Watch", f"/watch {sym}") if not held and sym not in self.store.watchlist else
+                 ("📅 Events", f"/events {sym}"), ("🔔 Price alert", f"/askalert {sym}")]]
+
     async def c_price(self, chat_id, args):
         sym, q = await self._resolve(chat_id, args)
         if q:
-            await self.send(chat_id, self.quote_text(q))
+            await self.send(chat_id, self.quote_text(q), buttons=self.stock_buttons(sym))
 
     async def c_search(self, chat_id, args):
         if not args:
@@ -899,10 +1198,34 @@ class Bot:
                   f"<i>Updated {ist()}</i>"]
         return "\n".join(lines)
 
+    async def mf_text(self) -> str:
+        from . import mf
+        funds = self.store.data.get("mf") or {}
+        if not funds:
+            return ""
+        sm = await mf.summary(funds)
+        lines = ["\n<b>🏛 Mutual funds</b>"]
+        for r in sm["rows"]:
+            pct = (r["pnl"] / r["invested"] * 100) if r["invested"] else 0
+            lines.append(f"{arrow(r['day'])} <b>{html.escape(r['name'][:45])}</b>\n    {r['units']:g} units · "
+                         f"value {rupees(r['current'])} · P&amp;L {signed(r['pnl'], pct)}"
+                         + (f" · NAV {r['nav']:,.2f} ({r['date']})" if r["nav"] else ""))
+        pct = (sm["pnl"] / sm["invested"] * 100) if sm["invested"] else 0
+        lines.append(f"Funds total: {rupees(sm['current'])} · P&amp;L {signed(sm['pnl'], pct)}")
+        return "\n".join(lines)
+
     async def c_portfolio(self, chat_id, args):
         for sym in self.store.holdings:
             await self.engine.get(sym)
-        await self.send(chat_id, self.portfolio_text())
+        text = self.portfolio_text()
+        mft = await self.mf_text()
+        if mft:
+            if not self.store.holdings:
+                text = "<b>Your portfolio</b>"
+            text += "\n" + mft
+        await self.send(chat_id, text,
+                        buttons=[[("🔄 Refresh", "/portfolio"), ("💡 Advice", "/advice")],
+                                 [("📊 Growth", "/growth"), ("📅 Events", "/events")]] if self.store.holdings else None)
 
     async def c_live(self, chat_id, args):
         """Edits one message every 2 s for 5 minutes (Telegram limits how fast bots can edit)."""
@@ -1563,6 +1886,10 @@ class Bot:
             r = self.store.root
             body["r"] = {"admins": r["admins"], "members": r["members"], "names": r["names"],
                          "invites": {k: v for k, v in r["invites"].items() if v.get("exp", 0) > time.time()}}
+            if r.get("master_key"):
+                body["r"]["mk"] = r["master_key"]        # key for everyone's saved broker logins
+            if r.get("ai_log_file"):
+                body["r"]["aif"] = r["ai_log_file"]      # AI track record file
         return json.dumps(body, separators=(",", ":"))
 
     async def _read_pinned(self, chat_id) -> tuple[dict | None, int | None, str]:
@@ -1632,14 +1959,33 @@ class Bot:
                     root["names"].setdefault(k, v)
                 for k, v in (rr.get("invites") or {}).items():
                     root["invites"].setdefault(k, v)
+                if rr.get("mk"):
+                    root.setdefault("master_key", rr["mk"])
+                if rr.get("aif") and not root.get("ai_log"):
+                    root["ai_log_file"] = rr["aif"]
+                    try:
+                        f = await self.call("getFile", file_id=rr["aif"])
+                        if f:
+                            resp = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
+                            root["ai_log"] = resp.json()
+                    except Exception:  # noqa: BLE001
+                        log.warning("Couldn't restore the AI track record")
                 queue += [m for m in root["members"] if m not in done]
             if restored:
                 log.info("Restored a portfolio from the Telegram backup (%d holdings)",
                          len(root["users"][str(uid)].get("holdings", {})))
         if self.brokers:
             self.brokers._migrate()
+            crypto = self.brokers.crypto
+            if hasattr(crypto, "ensure_master_key"):
+                crypto.ensure_master_key()
+                n = crypto.rotate_all()
+                if n:
+                    log.info("Moved %d saved broker logins to the new encryption key", n)
         self.store.save()
         self._backup_dirty.clear()
+        if self.store.root.get("master_key") and self.owners():
+            self.schedule_backup(str(self.owners()[0]))
 
     def schedule_backup(self, uid=None):
         try:

@@ -130,6 +130,22 @@ People without a linked broker get the free Yahoo prices.
    risks. Switch it on by adding `ANTHROPIC_API_KEY` in Render → Environment (paid per use, cached
    6 hours per stock). `CLAUDE_MODEL` picks another model (default `claude-opus-5-5`).
 
+## Buttons, events, growth chart, mutual funds
+
+- **Button menu:** /start shows a keyboard (Portfolio, Advice, Market, News, Find stock, Add stock,
+  Events, Growth, Alerts, More), and messages carry tap buttons, so nobody needs to type commands.
+- **AI track record:** every day the best model's call for each stock is saved and checked 5 trading
+  days later. /advice and /aimodels show how often it was right. The record is kept as a file in the
+  owner's chat so it survives restarts.
+- **/events:** results dates, ex-dividend dates (with the last dividend), and splits / bonus issues.
+  A reminder comes the day before. Splits and bonus issues after a stock was added adjust its quantity
+  and buy price automatically.
+- **/growth:** a chart of your portfolio against the Nifty 50. A snapshot is saved at each market
+  close; until there are a few, it shows how your current stocks moved over 3 months.
+- **/mf:** mutual funds by name, priced from the daily NAV (api.mfapi.in). ETFs like NIFTYBEES work like stocks.
+- **Saved broker logins** are encrypted with a random master key kept in the owner's backup (or
+  `SECRET_KEY` if set on Render), so changing the bot token no longer loses them.
+
 ## Sells, profit and tax
 
 - `/buy INFY 10 1540 2024-03-15`: buy with a date (needed to know short vs long term)

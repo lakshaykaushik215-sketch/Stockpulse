@@ -5,3 +5,4 @@ openpyxl>=3.1
 cryptography>=42
 numpy>=1.26
 anthropic>=0.80
+pillow>=10.1

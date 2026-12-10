@@ -25,6 +25,11 @@ class PriceSource:
         """Daily (time, close, volume) for several years, for the AI models."""
         return []
 
+    async def events(self, symbol: str) -> dict:
+        """{"earnings": [ts], "ex_div": ts|None, "div_amount": float|None,
+            "splits": [(ts, numerator, denominator)], "dividends": [(ts, amount)]}"""
+        return {"earnings": [], "ex_div": None, "div_amount": None, "splits": [], "dividends": []}
+
     async def history(self, symbol: str) -> list[tuple[float, float]]:
         """Return ~1 year of daily closes [(unix_ts, close)]."""
         return []

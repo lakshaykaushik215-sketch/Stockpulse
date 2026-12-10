@@ -92,8 +92,10 @@ async def main():
     if source_name != "mock":
         from app.brokers import BrokerPool
         from app.crypto import Crypto
-        brokers = BrokerPool(store, Crypto())
+        brokers = BrokerPool(store, Crypto(store))
     engine = PriceEngine(make_source(source_name, store), store, config.POLL_INTERVAL, brokers=brokers)
+    from app import ml
+    ml.attach(store)
     app = create_app(engine, store)
     server = uvicorn.Server(uvicorn.Config(app, host=config.WEB_HOST, port=config.WEB_PORT,
                                            log_level="warning"))

@@ -61,6 +61,12 @@ class MockSource(PriceSource):
             pts.append((now - (n - i) * 86400, p, random.randint(100000, 900000)))
         return pts
 
+    async def events(self, symbol):
+        now = time.time()
+        h = sum(map(ord, symbol))
+        return {"earnings": [now + (h % 20 + 1) * 86400], "ex_div": now + (h % 9 + 1) * 86400,
+                "div_amount": round(h % 30 + 2.5, 1), "splits": [], "dividends": [(now - 200 * 86400, 12.0)]}
+
     async def records(self, symbol):
         q = self.state.get(symbol)
         p = q.price if q else 1000

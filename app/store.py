@@ -159,6 +159,9 @@ class Store:
             self.holdings.pop(sym, None)
             self.data["lots"].pop(sym, None)
         else:
+            added = self.data.setdefault("added", {})
+            if sym not in added:
+                added[sym] = time.time()           # for split/bonus adjustments later
             self.holdings[sym] = {"qty": round(qty, 6),
                                   "avg": round(sum(l["qty"] * l["price"] for l in lots) / qty, 4)}
 

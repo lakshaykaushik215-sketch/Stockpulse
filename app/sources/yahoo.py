@@ -120,13 +120,14 @@ class YahooSource(PriceSource):
         return out
 
     # ---------- per-symbol chart fallback ----------
-    async def _chart(self, sym: str, interval: str, rng: str) -> dict | None:
+    async def _chart(self, sym: str, interval: str, rng: str, events: str | None = None) -> dict | None:
         if time.time() < self.backoff_until:
             return None
         async with self.sem:
             try:
                 r = await self.client.get(f"{self.host}/v8/finance/chart/{sym}",
-                                          params={"interval": interval, "range": rng})
+                                          params={"interval": interval, "range": rng,
+                                                  **({"events": events} if events else {})})
             except httpx.HTTPError as e:
                 self._fail(f"network error: {e!r}")
                 return None
@@ -281,6 +282,36 @@ class YahooSource(PriceSource):
                 "low52": raw("summaryDetail", "fiftyTwoWeekLow"),
                 "revenue_growth": raw("financialData", "revenueGrowth"),
                 "earnings_growth": raw("financialData", "earningsGrowth")}
+
+    async def events(self, symbol):
+        """Upcoming results / dividend dates, plus splits and dividends of the last 2 years.
+        Yahoo shows bonus issues as splits (a 1:1 bonus is a 2-for-1 split)."""
+        out = {"earnings": [], "ex_div": None, "div_amount": None, "splits": [], "dividends": []}
+        crumb = await self._get_crumb()
+        params = {"modules": "calendarEvents,summaryDetail"}
+        if crumb:
+            params["crumb"] = crumb
+        try:
+            r = await self.client.get(f"{self.host}/v10/finance/quoteSummary/{symbol}", params=params)
+            res = ((r.json().get("quoteSummary") or {}).get("result") or [{}])[0]
+            cal = res.get("calendarEvents") or {}
+            out["earnings"] = [d.get("raw") for d in (cal.get("earnings") or {}).get("earningsDate") or [] if d.get("raw")]
+            ex = cal.get("exDividendDate") or (res.get("summaryDetail") or {}).get("exDividendDate") or {}
+            out["ex_div"] = ex.get("raw") if isinstance(ex, dict) else None
+            rate = (res.get("summaryDetail") or {}).get("dividendRate") or {}
+            out["div_amount"] = rate.get("raw") if isinstance(rate, dict) else None
+        except Exception as e:  # noqa: BLE001
+            log.debug("events %s: %s", symbol, e)
+        res = await self._chart(symbol, "1d", "2y", events="div|split")
+        ev = (res or {}).get("events") or {}
+        for v in (ev.get("splits") or {}).values():
+            if v.get("numerator") and v.get("denominator"):
+                out["splits"].append((int(v["date"]), float(v["numerator"]), float(v["denominator"])))
+        for v in (ev.get("dividends") or {}).values():
+            out["dividends"].append((int(v["date"]), float(v.get("amount") or 0)))
+        out["splits"].sort()
+        out["dividends"].sort()
+        return out
 
     async def close(self):
         await self.client.aclose()
