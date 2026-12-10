@@ -49,6 +49,11 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /status — check the price feed is working
 /web — your private link to the live dashboard
 
+<b>Your broker account</b>
+/connect — link Angel One, Zerodha, Upstox or Groww: your portfolio syncs by itself
+/sync — update your portfolio from your broker now
+/login — Zerodha's daily login link · /disconnect — unlink
+
 <b>Portfolio</b>
 /buy INFY 10 1540 — add 10 shares bought at ₹1540 (add a date at the end for older buys)
 /sell INFY 5 1650 — record a sale (price optional; date optional at the end)
@@ -78,7 +83,9 @@ You also get a morning brief at 8:50 AM on trading days, and a message if the vi
 /news — latest news for stocks you hold
 /news HDFCBANK — news for one stock
 
-You also get automatic alerts when a holding moves sharply, when a price alert hits, and when fresh news appears for your holdings."""
+You also get automatic alerts when a holding moves sharply, when a price alert hits, and when fresh news appears for your holdings.
+
+Your portfolio is private: other people using this bot can't see it."""
 
 
 def inr(x: float) -> str:
@@ -105,7 +112,13 @@ class Bot:
         self.client = httpx.AsyncClient(timeout=40)
         self.live_tasks: dict[int, asyncio.Task] = {}
         self._backup_task: asyncio.Task | None = None
-        self._backup_text = ""
+        self._backup_text: dict[str, str] = {}
+        self._backup_dirty: set[str] = set()
+        self.convo: dict[int, dict] = {}          # chat -> in-progress /connect answers
+        self.username = ""
+        self.brokers = engine.brokers             # everyone's own broker accounts (BrokerPool)
+        if self.brokers:
+            self.brokers.on_login = self.on_broker_login
 
     # ---------- Telegram plumbing ----------
     async def call(self, method: str, **params):
@@ -136,18 +149,40 @@ class Bot:
         return result
 
     def owners(self) -> list[int]:
-        return sorted(config.TELEGRAM_ALLOWED_CHAT_IDS | set(self.store.data["owner_chat_ids"]))
+        """Admins (the owner). Everyone else is a member with their own portfolio."""
+        return sorted(set(config.TELEGRAM_ALLOWED_CHAT_IDS) | set(self.store.root["admins"]))
 
-    def allowed(self, chat_id: int) -> bool:
-        owners = self.owners()
-        if not owners:   # first person to talk to the bot claims it
-            self.store.data["owner_chat_ids"].append(chat_id)
-            self.store.save()
+    async def admit(self, chat_id: int, text: str, name: str) -> bool:
+        """Owner, members, or someone arriving with a valid invite link."""
+        root = self.store.root
+        for a in config.TELEGRAM_ALLOWED_CHAT_IDS:
+            if a not in root["admins"]:
+                root["admins"].append(a)
+        if not self.owners():    # first person to talk to the bot claims it
+            self.store.add_member(chat_id, name, admin=True)
             log.info("Chat %s is now the bot owner", chat_id)
             asyncio.create_task(self.call("setMyShortDescription",
                                           short_description=f"Personal stock tracker (StockPulse) · owner {chat_id}"))
             return True
-        return chat_id in owners
+        if self.store.is_member(chat_id):
+            return True
+        m = re.match(r"/start\s+(\S+)", text or "")
+        inv = root["invites"].get(m.group(1)) if m else None
+        if inv and inv.get("exp", 0) > time.time():
+            del root["invites"][m.group(1)]
+            self.store.add_member(chat_id, name)
+            log.info("New member %s joined", chat_id)
+            for admin in self.owners():
+                await self.send(admin, f"👋 {html.escape(name or str(chat_id))} joined StockPulse with your invite.")
+            await self.send(chat_id, f"👋 Welcome{', ' + html.escape(name) if name else ''}! You have your own private "
+                                     "portfolio here: nobody else can see it.\n\n"
+                                     "Start by adding your stocks: paste a list (one per line, e.g. <code>INFY 10 1500</code>) "
+                                     "or send your broker's holdings file. Or link your own Angel One, Zerodha, Upstox or Groww "
+                                     "account with /connect and your portfolio comes in by itself.\n\nAll commands: /help")
+            return False          # welcome already sent
+        await self.send(chat_id, "🔒 This is a private bot. Ask its owner for an invite link."
+                        + (" That invite link has expired or was already used." if m else ""))
+        return False
 
     async def run(self):
         me = await self.call("getMe")
@@ -155,7 +190,8 @@ class Bot:
             log.error("Telegram didn't accept the bot token. Run set-token.bat to enter it again. "
                       "The website keeps running.")
             return
-        log.info("Telegram bot @%s running. Open it in Telegram and send /start", me.get("username"))
+        self.username = me.get("username", "")
+        log.info("Telegram bot @%s running. Open it in Telegram and send /start", self.username)
         await self.restore_backup()
         self.store.on_change = self.schedule_backup
         await self.call("setMyCommands", commands=[
@@ -168,6 +204,8 @@ class Bot:
                 ("highalert", "When to alert on new highs"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
                 ("watchlist", "Show watchlist"), ("alert", "Price alert"),
                 ("alerts", "List alerts"), ("search", "Find a symbol"), ("web", "Open the live dashboard"),
+                ("connect", "Link Angel One, Zerodha, Upstox or Groww"), ("sync", "Update portfolio from your broker"),
+                ("login", "Zerodha daily login link"), ("invite", "Invite a friend (owner)"),
                 ("status", "Check the price feed"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
         asyncio.create_task(self.scheduler())
@@ -182,20 +220,36 @@ class Bot:
                 offset = u["update_id"] + 1
                 msg = u.get("message") or {}
                 text = (msg.get("text") or msg.get("caption") or "").strip()
-                chat_id = (msg.get("chat") or {}).get("id")
+                chat = msg.get("chat") or {}
+                chat_id = chat.get("id")
                 doc = msg.get("document")
                 if (not text and not doc) or chat_id is None:
                     continue
-                if not self.allowed(chat_id):
-                    await self.send(chat_id, "Sorry, this is a private bot.")
+                if chat.get("type", "private") != "private":
+                    continue          # personal data: private chats only
+                name = " ".join(filter(None, [(msg.get("from") or {}).get("first_name"),
+                                              (msg.get("from") or {}).get("last_name")]))
+                if not await self.admit(chat_id, text, name):
                     continue
+                if name and self.store.root["names"].get(str(chat_id)) != name:
+                    self.store.root["names"][str(chat_id)] = name
                 if doc:
-                    asyncio.create_task(self.handle_document(chat_id, doc, text))
+                    asyncio.create_task(self._as(chat_id, self.handle_document(chat_id, doc, text)))
                 else:
-                    asyncio.create_task(self.handle(chat_id, text))
+                    asyncio.create_task(self._as(chat_id, self.handle(chat_id, text, msg.get("message_id"))))
+
+    async def _as(self, chat_id, coro):
+        """Run a handler as this user (their own portfolio and settings)."""
+        self.store.use(chat_id)
+        return await coro
 
     # ---------- commands ----------
-    async def handle(self, chat_id: int, text: str):
+    async def handle(self, chat_id: int, text: str, msg_id: int | None = None):
+        self.store.use(chat_id)
+        if chat_id in self.convo and not text.startswith("/"):
+            return await self.connect_step(chat_id, text, msg_id)
+        if text.lower().startswith("/start ") and self.store.is_member(chat_id):
+            text = "/start"
         parts = text.split()
         cmd = parts[0].lower().split("@")[0]
         args = parts[1:]
@@ -218,8 +272,14 @@ class Bot:
                 "/advice": self.c_advice, "/signal": self.c_advice, "/analyse": self.c_advice,
                 "/analyze": self.c_advice, "/brief": self.c_brief,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
-                "/status": self.c_status, "/web": self.c_web, "/dashboard": self.c_web,
+                "/status": self.c_status, "/connect": self.c_connect, "/link": self.c_connect, "/broker": self.c_connect,
+                "/linkangel": self.c_connect, "/disconnect": self.c_disconnect, "/unlinkangel": self.c_disconnect,
+                "/sync": self.c_sync, "/login": self.c_login,
+                "/cancel": self.c_cancel, "/invite": self.c_invite, "/users": self.c_users,
+                "/removeuser": self.c_removeuser, "/web": self.c_web, "/dashboard": self.c_web,
             }.get(cmd)
+            if cmd == "/linkangel":
+                args = ["angel"]
             if handler is self.c_import:
                 return await self.c_import(chat_id, args, text=text.split(None, 1)[1] if len(parts) > 1 else "")
             if handler is None:
@@ -460,14 +520,15 @@ class Bot:
         lines.append("\n<i>Times are when the price feed first showed the new high.</i>")
         await self.send(chat_id, "\n".join(lines))
 
-    async def check_highs(self):
-        events, self.engine.events[:] = list(self.engine.events), []
+    async def check_highs(self, events: list[dict]):
+        uid = self.store.uid
+        events = [e for e in events if e.get("src", "yahoo") == self.engine.source_for(uid, e["symbol"])]
         mode = self.store.settings.get("high_alerts", "smart")
         if mode in ("off", "summary") or not events:
             return
         watch = set(self.store.holdings) | {s for s in self.store.watchlist if not s.startswith("^")}
         now = time.time()
-        sent = self.__dict__.setdefault("_high_sent", {})
+        sent = self.__dict__.setdefault("_high_sent", {}).setdefault(uid, {})
         today = ist(fmt="%Y-%m-%d")
         after_open = datetime.now(IST).strftime("%H:%M") >= "09:45"
         out = []
@@ -495,8 +556,7 @@ class Bot:
                 sent[key] = now
                 out.append(f"⬆️ New day high: <b>{display_symbol(sym)}</b> {inr(ev['price'])} at {ist(ev['time'])}{day_pct}")
         if out:
-            for chat in self.owners():
-                await self.send(chat, "\n".join(out))
+            await self.send(self.store.chat_id, "\n".join(out))
 
     # ---------- update settings ----------
     async def c_updates(self, chat_id, args):
@@ -554,71 +614,62 @@ class Bot:
         sent: set[str] = set()
         while True:
             await asyncio.sleep(30)
-            try:
-                now = datetime.now(IST)
-                mode = self.store.settings.get("updates", "hourly")
-                if now.weekday() >= 5 or not self.store.holdings or mode not in UPDATE_MODES:
-                    continue
-                bkey = now.strftime("%Y-%m-%d brief")
-                bt = now.replace(hour=8, minute=50, second=0, microsecond=0)
-                if bkey not in sent and bt <= now < bt + timedelta(minutes=10) and mode != "off":
-                    sent.add(bkey)
-                    text = await self.morning_brief()
-                    for chat in self.owners():
-                        await self.send(chat, text)
-                for slot in UPDATE_MODES[mode]:
-                    h, m = map(int, slot.split(":"))
-                    t = now.replace(hour=h, minute=m, second=0, microsecond=0)
-                    key = now.strftime("%Y-%m-%d ") + slot
-                    if key in sent or not (t <= now < t + timedelta(minutes=5)):
-                        continue
-                    sent.add(key)
-                    for sym in list(self.store.holdings) + ["^NSEI"]:
-                        await self.engine.get(sym)
-                    if not self.market_traded_today():
-                        continue          # holiday: market didn't open
-                    title = ("🔔 Market open" if slot == "09:20" else
-                             "🏁 Market close summary" if slot == "15:35" else f"🕒 {slot} update")
-                    for chat in self.owners():
-                        await self.send(chat, self.summary_text(title))
-            except Exception:  # noqa: BLE001
-                log.exception("scheduler error")
+            for uid in self.store.all_users():
+                with self.store.as_user(uid):
+                    try:
+                        await self.daily_broker_jobs(sent)
+                        await self._schedule_user(sent)
+                    except Exception:  # noqa: BLE001
+                        log.exception("scheduler error")
+
+    async def _schedule_user(self, sent: set):
+        now = datetime.now(IST)
+        uid = self.store.uid
+        mode = self.store.settings.get("updates", "hourly")
+        if now.weekday() >= 5 or not self.store.holdings or mode not in UPDATE_MODES:
+            return
+        bkey = now.strftime(f"{uid} %Y-%m-%d brief")
+        bt = now.replace(hour=8, minute=50, second=0, microsecond=0)
+        if bkey not in sent and bt <= now < bt + timedelta(minutes=10) and mode != "off":
+            sent.add(bkey)
+            await self.send(self.store.chat_id, await self.morning_brief())
+        for slot in UPDATE_MODES[mode]:
+            h, m = map(int, slot.split(":"))
+            t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            key = now.strftime(f"{uid} %Y-%m-%d ") + slot
+            if key in sent or not (t <= now < t + timedelta(minutes=5)):
+                continue
+            sent.add(key)
+            for sym in list(self.store.holdings) + ["^NSEI"]:
+                await self.engine.get(sym)
+            if not self.market_traded_today():
+                continue          # holiday: market didn't open
+            title = ("🔔 Market open" if slot == "09:20" else
+                     "🏁 Market close summary" if slot == "15:35" else f"🕒 {slot} update")
+            await self.send(self.store.chat_id, self.summary_text(title))
 
     async def c_web(self, chat_id, args):
-        key = config.dashboard_key()
+        key = config.dashboard_key(str(chat_id))
         if config.PUBLIC_URL:
             url = f"{config.PUBLIC_URL}/?key={key}" if key else config.PUBLIC_URL
-            await self.send(chat_id, f"📊 Your live dashboard (private, don't share this link):\n{html.escape(url)}")
+            await self.send(chat_id, f"📊 Your live dashboard (private to you, don't share this link):\n{html.escape(url)}")
         else:
             await self.send(chat_id, f"📊 Dashboard: http://localhost:{config.WEB_PORT} (open it on the computer running StockPulse)")
 
     async def c_status(self, chat_id, args):
-        h = self.engine.source.health()
+        h = self.engine.health()
         last = ist(h["last_ok"]) if h.get("last_ok") else "never"
-        await self.send(chat_id, f"<b>Status</b>\nPrice source: {h['source']} ({h.get('mode') or '-'})\n"
-                                 f"Last good price update: {last}\nTracking {len(self.engine.quotes)} symbols"
-                                 + (f"\n⚠️ {html.escape(h['error'])}" if h.get("error") else "\n✅ All good")
-                                 + self.angel_settings_text())
-
-    def angel_settings_text(self) -> str:
-        import os
-        from .sources.angel import _normalise_env
-        _normalise_env()
-        keys = ["ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET"]
-        seen = [k for k in keys if os.getenv(k, "").strip()]
-        if not seen:
-            near = sorted(k for k in os.environ if "ANGEL" in k.upper() and k not in keys)
-            return ("\n\nAngel One: no settings found"
-                    + (f" (found similar names: {html.escape(', '.join(near))}; check spelling)" if near else ""))
-        lines = ["\n\n<b>Angel One settings</b>"] + [f"{'✅' if k in seen else '❌ missing'} {k}" for k in keys]
-        tot = os.getenv("ANGEL_TOTP_SECRET", "").replace(" ", "")
-        if tot:
-            import base64
-            try:
-                base64.b32decode(tot.upper() + "=" * (-len(tot) % 8))
-            except Exception:  # noqa: BLE001
-                lines.append("⚠️ ANGEL_TOTP_SECRET doesn't look like a TOTP key (should be letters A-Z and digits 2-7)")
-        return "\n".join(lines)
+        linked = self.engine.is_linked()
+        lines = [f"<b>Status</b>\nPrice source: {h['source']} ({h.get('mode') or '-'})",
+                 f"Last good price update: {last}",
+                 f"Tracking {len(self.store.holdings)} holdings, {len(self.engine.symbols())} symbols in total",
+                 f"⚠️ {html.escape(h['error'])}" if h.get("error") else "✅ All good",
+                 "", self.broker_status(chat_id)]
+        if self.store.is_admin(chat_id):
+            lines.append(f"\n👥 Users: {len(self.store.all_users())} · /users · /invite")
+            if not linked:
+                lines.append(self.angel_settings_text().strip())
+        await self.send(chat_id, "\n".join(lines))
 
     async def c_help(self, chat_id, args):
         await self.send(chat_id, HELP)
@@ -933,12 +984,20 @@ class Bot:
         last_news = 0.0
         while True:
             await sub.get()
-            await self.check_price_alerts()
-            await self.check_moves()
-            await self.check_highs()
-            if config.NEWS_PUSH_MINUTES > 0 and time.time() - last_news > config.NEWS_PUSH_MINUTES * 60:
+            events, self.engine.events[:] = list(self.engine.events), []
+            news_due = config.NEWS_PUSH_MINUTES > 0 and time.time() - last_news > config.NEWS_PUSH_MINUTES * 60
+            if news_due:
                 last_news = time.time()
-                asyncio.create_task(self.push_news())
+            for uid in self.store.all_users():
+                with self.store.as_user(uid):
+                    try:
+                        await self.check_price_alerts()
+                        await self.check_moves()
+                        await self.check_highs(events)
+                        if news_due:
+                            asyncio.create_task(self.push_news())   # keeps this user's context
+                    except Exception:  # noqa: BLE001
+                        log.exception("alert check failed")
 
     async def check_price_alerts(self):
         fired = []
@@ -968,9 +1027,8 @@ class Bot:
                 marks[sym] = round(q.change_pct, 2)
                 self.store.save()
                 word = "up" if q.change_pct > last else "down"
-                for chat in self.owners():
-                    await self.send(chat, f"{'📈' if word == 'up' else '📉'} Big move: <b>{display_symbol(sym)}</b> is {word}, now "
-                                          f"{signed(q.change, q.change_pct)} today\n\n" + self.quote_text(q))
+                await self.send(self.store.chat_id, f"{'📈' if word == 'up' else '📉'} Big move: <b>{display_symbol(sym)}</b> is {word}, now "
+                                                    f"{signed(q.change, q.change_pct)} today\n\n" + self.quote_text(q))
 
     async def push_news(self):
         seen = set(self.store.data["seen_news"])
@@ -991,101 +1049,498 @@ class Bot:
         for it in fresh[:8]:
             lines.append(f"• <b>{display_symbol(it['symbol'])}</b>: <a href=\"{html.escape(it['link'])}\">"
                          f"{html.escape(it['title'])}</a> <i>{html.escape(it['source'])}</i>")
-        for chat in self.owners():
-            await self.send(chat, "\n".join(lines))
+        await self.send(self.store.chat_id, "\n".join(lines))
 
-    # ---------- portfolio backup inside the owner's Telegram chat ----------
-    # Free cloud hosts wipe files on restart, so the portfolio, watchlist and alerts are
-    # also kept as a pinned message in the owner's chat and restored from there.
+
+    # ---------- linking your own broker account ----------
+    CONNECT_MENU = ("<b>Link your broker account</b>\n\n"
+                    "Your portfolio is pulled from your own account and kept in sync, and where the broker allows it "
+                    "you get its live prices. Your login details are stored encrypted and only used for you.\n\n"
+                    "Reply with a number:\n"
+                    "1. Angel One: portfolio + live prices, fully automatic (free)\n"
+                    "2. Zerodha: portfolio (free Kite Connect Personal app). You tap a login link each morning. "
+                    "Live prices only with Zerodha's paid Connect plan, otherwise the free feed\n"
+                    "3. Upstox: portfolio + live prices with a 1-year token, no daily login (free)\n"
+                    "4. Groww: portfolio + live prices, automatic (needs Groww's paid Trading API subscription)\n"
+                    "5. Any other broker (Dhan, Kotak, ICICI, Fyers, 5paisa…)\n\n"
+                    "/cancel to stop")
+    BROKER_ALIASES = {"1": "angel", "angel": "angel", "angelone": "angel", "2": "zerodha", "zerodha": "zerodha",
+                      "kite": "zerodha", "3": "upstox", "upstox": "upstox", "upstocks": "upstox", "4": "groww",
+                      "groww": "groww", "grow": "groww", "5": "other", "other": "other"}
+
+    def broker_steps(self, broker: str) -> tuple[str, list[tuple[str, str, bool]]]:
+        from .brokers import SERVER_IPS, callback_url
+        if broker == "angel":
+            return ("<b>Angel One</b> (about 5 minutes, one time)\n\n"
+                    "1. Open https://smartapi.angelbroking.com and log in with your Angel One client ID.\n"
+                    "2. Tap <b>My Apps → Create an app</b>. Type: <b>Trading API</b>. Any app name. "
+                    "Redirect URL: <code>https://www.google.com</code>. "
+                    "Primary static IP: <code>74.220.52.173</code>, secondary: <code>74.220.60.219</code>.\n"
+                    "3. Open https://smartapi.angelbroking.com/enable-totp, log in, and copy the long key shown "
+                    "under the QR code.\n\nEach message with a secret is deleted from this chat after I read it.",
+                    [("api_key", "Send the <b>API key</b> of the app you created.", True),
+                     ("client_code", "Send your Angel One <b>client ID</b> (like A123456).", False),
+                     ("pin", "Send your Angel One <b>PIN</b> (the 4-digit login PIN).", True),
+                     ("totp_secret", "Send the <b>TOTP key</b>: the long code of letters and numbers under the QR code.", True)])
+        if broker == "zerodha":
+            return ("<b>Zerodha</b> (about 5 minutes, one time)\n\n"
+                    "1. Open https://developers.kite.trade and sign up / log in.\n"
+                    "2. Tap <b>Create new app</b> and pick <b>Personal</b> (free). Any app name, your Zerodha client ID, "
+                    f"and this as the <b>Redirect URL</b>:\n<code>{html.escape(callback_url('zerodha'))}</code>\n"
+                    "Leave Postback URL empty.\n"
+                    "3. Open the app you made and copy its <b>API key</b> and <b>API secret</b>.\n\n"
+                    "Zerodha needs you to log in once a day: I'll send you a login link each trading morning.",
+                    [("api_key", "Send the <b>API key</b>.", True),
+                     ("api_secret", "Send the <b>API secret</b>.", True)])
+        if broker == "upstox":
+            return ("<b>Upstox</b> (about 3 minutes, one time)\n\n"
+                    "1. Open https://account.upstox.com/developer/apps and log in.\n"
+                    "2. If you have no app yet, create one (any name, redirect URL <code>https://www.google.com</code>). "
+                    f"In the app's settings add these allowed (static) IPs: <code>{SERVER_IPS}</code>. "
+                    "Upstox needs this for portfolio sync.\n"
+                    "3. Open the <b>Analytics</b> tab, tap <b>Generate token</b> and copy it (it's very long, use the copy icon).\n\n"
+                    "The token works for a year, so there's no daily login.",
+                    [("token", "Send the <b>Analytics token</b>.", True)])
+        if broker == "groww":
+            return ("<b>Groww</b>\n\n"
+                    "Groww only allows this with its <b>Trading API subscription</b> (paid), which you can buy on the Groww "
+                    "website under Profile → Trading APIs.\n\n"
+                    "1. On the Groww website, open <b>Trading APIs → API keys</b>.\n"
+                    "2. Generate a key of type <b>TOTP</b>. Groww shows the API key and a QR code with a secret "
+                    "key next to it: copy both.",
+                    [("api_key", "Send the <b>API key</b> (TOTP type).", True),
+                     ("totp_secret", "Send the <b>TOTP secret</b> (the long code of letters and numbers shown with the QR code).", True)])
+        return "", []
+
+    async def c_connect(self, chat_id, args, msg_id=None):
+        choice = self.BROKER_ALIASES.get((args[0] if args else "").lower().replace(" ", ""))
+        if not choice:
+            self.convo[chat_id] = {"step": "choose"}
+            return await self.send(chat_id, self.CONNECT_MENU)
+        if choice == "other":
+            self.convo.pop(chat_id, None)
+            return await self.send(chat_id, "Other brokers can't be linked directly yet, but your portfolio still works:\n\n"
+                                            "Download your <b>holdings</b> file (CSV or Excel) from your broker's app or website "
+                                            "and send it here. Send it again whenever you buy or sell to update. "
+                                            "Prices come from the free feed.\n\nSee /import for more.")
+        if choice == "zerodha" and not config.PUBLIC_URL:
+            return await self.send(chat_id, "Zerodha needs StockPulse to be online (like on Render) for its login page.")
+        intro, steps = self.broker_steps(choice)
+        self.convo[chat_id] = {"step": 0, "broker": choice, "answers": {}, "steps": steps}
+        await self.send(chat_id, intro)
+        await self.send(chat_id, steps[0][1] + "\n\n/cancel to stop")
+
+    async def connect_step(self, chat_id, text, msg_id=None):
+        st = self.convo.get(chat_id)
+        if not st:
+            return
+        if st["step"] == "choose":
+            choice = self.BROKER_ALIASES.get(text.strip().lower().replace(" ", ""))
+            if not choice:
+                return await self.send(chat_id, "Reply with a number from 1 to 5, or /cancel.")
+            return await self.c_connect(chat_id, [choice])
+        field, _, secret = st["steps"][st["step"]]
+        if secret and msg_id:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=msg_id)
+        value = text.strip()
+        if field in ("totp_secret", "api_key", "token", "api_secret", "pin"):
+            value = value.replace(" ", "")
+        st["answers"][field] = value
+        st["step"] += 1
+        if st["step"] < len(st["steps"]):
+            return await self.send(chat_id, ("🔒 Got it, and deleted your message.\n\n" if secret else "")
+                                   + st["steps"][st["step"]][1])
+        self.convo.pop(chat_id, None)
+        await self.finish_connect(chat_id, st["broker"], st["answers"])
+
+    async def finish_connect(self, chat_id, broker, answers):
+        from .brokers import NAMES, BrokerError
+        pool = self.brokers
+        if not pool:
+            return await self.send(chat_id, "Broker linking isn't available in demo mode.")
+        creds = {"broker": broker, **answers}
+        client = pool.make(creds)
+        note = await self.send(chat_id, f"⏳ Checking your {NAMES[broker]} details…")
+        try:
+            await client.check()
+        except BrokerError as e:
+            await client.close()
+            return await self.send(chat_id, f"❌ {html.escape(str(e))}\n\nNothing was saved. Try again with /connect")
+        except Exception as e:  # noqa: BLE001
+            await client.close()
+            return await self.send(chat_id, f"❌ Couldn't reach {NAMES[broker]} ({html.escape(e.__class__.__name__)}). "
+                                            "Nothing was saved. Try again in a few minutes with /connect")
+        await client.close()
+        if note:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+        pool.save_creds(chat_id, creds)
+        self.store.data["synced"] = []
+        self.store.save()
+        if broker == "zerodha":
+            link = pool.login_link(chat_id)
+            return await self.send(chat_id, "✅ Zerodha linked and saved (encrypted).\n\n"
+                                            f"Now log in for today: <a href=\"{html.escape(link)}\">tap here to log in to Zerodha</a>. "
+                                            "After you log in, I'll pull in your portfolio.\n\n"
+                                            "Each trading morning I'll send a fresh login link (Zerodha requires a daily login). "
+                                            "Get one any time with /login")
+        await self.send(chat_id, f"✅ {NAMES[broker]} linked and saved (encrypted). Getting your portfolio…")
+        await self.do_sync(chat_id, announce=True)
+
+    async def c_cancel(self, chat_id, args):
+        if self.convo.pop(chat_id, None):
+            return await self.send(chat_id, "Cancelled. Nothing was saved.")
+        await self.send(chat_id, "Nothing to cancel.")
+
+    async def c_disconnect(self, chat_id, args):
+        from .brokers import NAMES
+        creds = self.brokers.creds_for(chat_id) if self.brokers else None
+        if not creds:
+            return await self.send(chat_id, "You haven't linked a broker. Send /connect to link one.")
+        if creds.get("from_env"):
+            return await self.send(chat_id, "Your Angel One account is set in the server's settings (Render → Environment). "
+                                            "Remove the ANGEL_ variables there to unlink it.")
+        self.brokers.save_creds(chat_id, None)
+        self.store.data["synced"] = []
+        self.store.save()
+        await self.send(chat_id, f"🔓 {NAMES.get(creds['broker'], 'Broker')} unlinked and your saved details deleted. "
+                                 "Your portfolio here stays as it is. You can also delete the app/token on the broker's website.")
+
+    async def c_login(self, chat_id, args):
+        creds = self.brokers.creds_for(chat_id) if self.brokers else None
+        if not creds:
+            return await self.send(chat_id, "You haven't linked a broker. Send /connect to link one.")
+        if creds["broker"] != "zerodha":
+            return await self.send(chat_id, "Your broker logs in by itself, nothing to do. Check with /status")
+        link = self.brokers.login_link(chat_id)
+        await self.send(chat_id, f"🔑 <a href=\"{html.escape(link)}\">Tap here to log in to Zerodha for today</a>. "
+                                 "The link works for 3 hours.")
+
+    async def on_broker_login(self, uid):
+        with self.store.as_user(uid):
+            await self.send(int(uid), "✅ Logged in to Zerodha for today. Syncing your portfolio…")
+            await self.do_sync(int(uid), announce=True)
+
+    async def c_sync(self, chat_id, args):
+        if not (self.brokers and self.brokers.creds_for(chat_id)):
+            return await self.send(chat_id, "Link your broker first with /connect, or send your holdings file to update your portfolio.")
+        await self.do_sync(chat_id, announce=True)
+
+    async def do_sync(self, chat_id, announce: bool = False) -> bool:
+        """Pull holdings from the person's broker and update their portfolio here."""
+        from .brokers import NAMES, BrokerError
+        client = self.brokers.client_for(chat_id) if self.brokers else None
+        if not client:
+            return False
+        if client.daily_login and not client.logged_in():
+            if announce:
+                await self.c_login(chat_id, [])
+            return False
+        try:
+            rows = await client.holdings()
+        except BrokerError as e:
+            if announce:
+                await self.send(chat_id, f"⚠️ {html.escape(str(e))}")
+            return False
+        except Exception as e:  # noqa: BLE001
+            log.exception("sync failed")
+            if announce:
+                await self.send(chat_id, f"⚠️ Couldn't get your holdings from {client.label} ({html.escape(e.__class__.__name__)}). Try /sync later.")
+            return False
+        self.brokers.persist(chat_id, client)
+        lines = self.apply_sync(rows)
+        name = NAMES.get(client.broker, client.broker)
+        if lines:
+            await self.send(chat_id, f"🔄 <b>Synced with {name}</b>\n" + "\n".join(lines) + "\n\nSee everything with /portfolio")
+        elif announce:
+            await self.send(chat_id, f"🔄 Synced with {name}: {len(rows)} holdings, no changes. /portfolio")
+        return True
+
+    def apply_sync(self, rows: list[dict]) -> list[str]:
+        from .tax import today
+        d = self.store.data
+        first = "synced" not in d or not d["synced"]
+        prev = set(d.get("synced") or [])
+        isins = self.store.root.setdefault("isins", {})
+        new: dict[str, dict] = {}
+        for r in rows:
+            if r.get("isin"):
+                isins[r["symbol"]] = r["isin"]
+            if r["symbol"] in new:          # same stock on NSE and BSE lines
+                o = new[r["symbol"]]
+                tot = o["qty"] + r["qty"]
+                o["avg"] = (o["qty"] * o["avg"] + r["qty"] * r["avg"]) / tot if tot else 0
+                o["qty"] = tot
+            else:
+                new[r["symbol"]] = dict(r)
+        out = []
+        for sym, r in new.items():
+            cur = self.store.holdings.get(sym)
+            qty, avg = r["qty"], r["avg"]
+            if not cur:
+                self.store.data.setdefault("lots", {})[sym] = [{"qty": qty, "price": round(avg, 4), "date": None if first else today()}]
+                self.store._sync_holding(sym)
+                out.append(f"➕ {display_symbol(sym)}: {qty:g} @ {inr(avg)}")
+            elif qty > cur["qty"] + 1e-6:
+                diff = qty - cur["qty"]
+                price = (avg * qty - cur["avg"] * cur["qty"]) / diff if avg else 0
+                if price <= 0:
+                    price = avg
+                self.store.buy(sym, diff, round(price, 2))
+                out.append(f"🟢 {display_symbol(sym)}: bought {diff:g} more (now {qty:g})")
+            elif qty < cur["qty"] - 1e-6:
+                diff = cur["qty"] - qty
+                q = self.engine.quotes.get(sym)
+                self.store.sell(sym, diff, q.price if q else None)
+                out.append(f"🔴 {display_symbol(sym)}: sold {diff:g}" + (f" (recorded at today's price {inr(q.price)})" if q else "")
+                           + f", {qty:g} left")
+        gone = [s for s in self.store.holdings if s not in new and (s in prev)]
+        for sym in gone:
+            q = self.engine.quotes.get(sym)
+            qty = self.store.holdings[sym]["qty"]
+            self.store.sell(sym, qty, q.price if q else None)
+            out.append(f"🔴 {display_symbol(sym)}: sold all {qty:g}" + (f" (recorded at today's price {inr(q.price)})" if q else ""))
+        if first:
+            extra = [s for s in self.store.holdings if s not in new]
+            if extra:
+                out.append("\nℹ️ Kept these, which aren't in your broker account (added by you here): "
+                           + ", ".join(display_symbol(s) for s in extra) + ". Remove with /sell if you don't hold them.")
+            if new and any(l.get("date") is None for s in new for l in self.store.lots(s)):
+                out.append("\nℹ️ Brokers don't share buy dates, so for tax (short vs long term) set them with "
+                           "<code>/buydate INFY 2024-03-15</code>.")
+        d["synced"] = sorted(new)
+        self.store.save()
+        return out
+
+    def broker_status(self, chat_id) -> str:
+        from .brokers import NAMES
+        creds = self.brokers.creds_for(chat_id) if self.brokers else None
+        if not creds:
+            return "Your broker: not linked. Send /connect to link Angel One, Zerodha, Upstox or Groww"
+        c = self.brokers.client_for(chat_id)
+        name = NAMES.get(creds["broker"], creds["broker"])
+        bits = [f"Your broker: {name} linked ✅"]
+        if c.daily_login:
+            bits.append("logged in for today" if c.logged_in() else "needs today's login: /login")
+        if not c.live_prices:
+            bits.append("portfolio sync only (prices from the free feed)")
+        elif self.engine.is_linked(str(chat_id)):
+            bits.append("live prices from your account")
+        return " · ".join(bits) + "\n/sync to update portfolio · /disconnect to unlink"
+
+    async def daily_broker_jobs(self, sent: set):
+        """8:35 AM: sync automatic brokers, send Zerodha login links. 3:45 PM: sync again."""
+        now = datetime.now(IST)
+        if now.weekday() >= 5 or not self.brokers:
+            return
+        uid = self.store.uid
+        client = self.brokers.client_for(uid)
+        if not client:
+            return
+        for slot in ("08:35", "15:45"):
+            h, m = map(int, slot.split(":"))
+            t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            key = now.strftime(f"{uid} %Y-%m-%d sync ") + slot
+            if key in sent or not (t <= now < t + timedelta(minutes=10)):
+                continue
+            sent.add(key)
+            if client.daily_login and not client.logged_in():
+                if slot == "08:35" and self.store.settings.get("login_reminder", True):
+                    link = self.brokers.login_link(uid)
+                    await self.send(int(uid), f"☀️ Good morning! <a href=\"{html.escape(link)}\">Tap here to log in to Zerodha</a> "
+                                              "so I can keep your portfolio in sync today.")
+                continue
+            await self.do_sync(int(uid))
+
+    # ---------- inviting other people ----------
+    async def c_invite(self, chat_id, args):
+        import secrets
+        if not self.store.is_admin(chat_id):
+            return await self.send(chat_id, "Only the bot's owner can invite people.")
+        code = secrets.token_urlsafe(9).replace("-", "x").replace("_", "y")
+        self.store.root["invites"][code] = {"exp": time.time() + 7 * 86400, "by": chat_id}
+        self.store.save()
+        link = f"https://t.me/{self.username}?start={code}" if self.username else f"/start {code}"
+        await self.send(chat_id, "🎟 <b>Invite link</b> (works once, for 7 days):\n"
+                                 f"{html.escape(link)}\n\nSend it to your friend. When they open it and tap Start, they get "
+                                 "their own private portfolio here, and can link their own Angel One, Zerodha, Upstox or "
+                                 "Groww account with /connect. They can't see yours.")
+
+    async def c_users(self, chat_id, args):
+        if not self.store.is_admin(chat_id):
+            return await self.send(chat_id, "Only the bot's owner can see this.")
+        from .brokers import NAMES
+        lines = ["<b>👥 People using your bot</b>"]
+        for u in self.store.all_users():
+            name = self.store.root["names"].get(str(u)) or str(u)
+            ud = self.store.root["users"].get(str(u), {})
+            creds = self.brokers.creds_for(u) if self.brokers else None
+            lines.append(f"• {html.escape(name)} ({'owner' if self.store.is_admin(u) else 'member'}) · "
+                         f"{len(ud.get('holdings', {}))} stocks · "
+                         + (NAMES.get(creds['broker'], '?') if creds else "no broker")
+                         + ("" if self.store.is_admin(u) else f" · remove: <code>/removeuser {u}</code>"))
+        lines.append("\nInvite someone with /invite")
+        await self.send(chat_id, "\n".join(lines))
+
+    async def c_removeuser(self, chat_id, args):
+        if not self.store.is_admin(chat_id):
+            return await self.send(chat_id, "Only the bot's owner can remove people.")
+        if not args or not args[0].lstrip("-").isdigit():
+            return await self.send(chat_id, "Usage: <code>/removeuser ID</code> (see the IDs with /users)")
+        uid = int(args[0])
+        if not self.store.remove_member(uid):
+            return await self.send(chat_id, "That person isn't a member (or is the owner).")
+        name = self.store.root["names"].pop(str(uid), str(uid))
+        self.store.root["users"].pop(str(uid), None)
+        if self.brokers:
+            self.brokers.save_creds(uid, None)
+        self.store.save()
+        await self.send(chat_id, f"Removed {html.escape(name)} and deleted their portfolio and saved broker details.")
+
+    # ---------- backup in Telegram (survives server restarts) ----------
     BACKUP_HEAD = "📌 StockPulse backup: keep this message pinned. It saves your portfolio so nothing is lost when the server restarts."
 
+    def _backup_body(self, uid: str) -> str:
+        ud = {k: v for k, v in self.store.root["users"].get(uid, {}).items() if k not in ("backup_msg_id", "seen_news")}
+        body = {"v": 2, "u": ud}
+        enc = self.store.root.get("broker_creds", {}).get(uid)
+        if enc:
+            body["b"] = enc                      # encrypted with the server's key
+        if self.store.is_admin(uid):
+            r = self.store.root
+            body["r"] = {"admins": r["admins"], "members": r["members"], "names": r["names"],
+                         "invites": {k: v for k, v in r["invites"].items() if v.get("exp", 0) > time.time()}}
+        return json.dumps(body, separators=(",", ":"))
+
+    async def _read_pinned(self, chat_id) -> tuple[dict | None, int | None, str]:
+        chat = await self.call("getChat", chat_id=chat_id) or {}
+        pm = chat.get("pinned_message") or {}
+        text = pm.get("text") or ""
+        if (pm.get("document") or {}).get("file_name") == "stockpulse-backup.json":
+            f = await self.call("getFile", file_id=pm["document"]["file_id"])
+            if f:
+                r = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
+                text = "📌 StockPulse backup\n" + r.text
+        if not text.startswith("📌 StockPulse backup") or "{" not in text:
+            return None, None, ""
+        try:
+            return json.loads(text[text.index("{"):]), pm.get("message_id"), text
+        except ValueError:
+            return None, None, ""
+
+    def _restore_user(self, uid: str, data: dict):
+        users = self.store.root["users"]
+        cur = users.get(uid) or {}
+        if cur.get("holdings") or cur.get("alerts"):
+            return False                        # local data is newer
+        if data.get("v") == 2:
+            ud = data.get("u") or {}
+            if data.get("b"):
+                self.store.root.setdefault("broker_creds", {}).setdefault(uid, data["b"])
+        else:                                   # first version: one person's data
+            ud = {"holdings": data.get("h", {}), "watchlist": data.get("w"), "alerts": data.get("a", []),
+                  "settings": data.get("s"), "lots": data.get("l"), "trades": data.get("t")}
+            if data.get("k"):
+                self.store.root.setdefault("angel_tokens", {}).update(data["k"])
+        users.setdefault(uid, {}).update({k: v for k, v in ud.items() if v is not None})
+        return True
+
     async def restore_backup(self):
+        root = self.store.root
         owners = self.owners()
         if not owners:
             r = await self.call("getMyShortDescription")
             m = re.search(r"owner (-?\d+)", (r or {}).get("short_description", ""))
             if m:
                 owners = [int(m.group(1))]
-                self.store.data["owner_chat_ids"] = owners      # keep the owner after a restart
-                self.store.save()
-        for owner in owners:
-            chat = await self.call("getChat", chat_id=owner) or {}
-            pm = chat.get("pinned_message") or {}
-            text = pm.get("text") or ""
-            if (pm.get("document") or {}).get("file_name") == "stockpulse-backup.json":
-                f = await self.call("getFile", file_id=pm["document"]["file_id"])
-                if f:
-                    r = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
-                    text = "📌 StockPulse backup\n" + r.text
-            if not text.startswith("📌 StockPulse backup") or "{" not in text:
+                root["admins"] = sorted(set(root["admins"]) | set(owners))
+                root["members"] = sorted(set(root["members"]) | set(owners))
+        done = set()
+        queue = list(owners) + list(self.store.all_users())
+        while queue:
+            uid = queue.pop(0)
+            if uid in done:
                 continue
-            try:
-                data = json.loads(text[text.index("{"):])
-            except ValueError:
+            done.add(uid)
+            data, mid, text = await self._read_pinned(uid)
+            if not data:
                 continue
-            self.store.data["backup_msg_id"] = pm["message_id"]
-            self._backup_text = text
-            fresh = not self.store.holdings and not self.store.data["alerts"]
-            if fresh:
-                self.store.data["owner_chat_ids"] = sorted(set(self.store.data["owner_chat_ids"]) | set(data.get("o", [])) | {owner})
-                self.store.data["holdings"] = data.get("h", {})
-                self.store.data["watchlist"] = data.get("w", self.store.watchlist)
-                self.store.data["alerts"] = data.get("a", [])
-                for short, key in (("s", "settings"), ("l", "lots"), ("t", "trades"), ("k", "angel_tokens")):
-                    if data.get(short):
-                        self.store.data[key] = data[short]
-                self.store.save()
-                log.info("Restored %d holdings from the Telegram backup", len(self.store.holdings))
-            return
+            restored = self._restore_user(str(uid), data)
+            root["users"].setdefault(str(uid), {})["backup_msg_id"] = mid
+            self._backup_text[str(uid)] = text
+            if data.get("o"):                   # old backup: list of owners
+                root["admins"] = sorted(set(root["admins"]) | {int(x) for x in data["o"]})
+                root["members"] = sorted(set(root["members"]) | {int(x) for x in data["o"]})
+            if data.get("r") and int(uid) in owners:
+                rr = data["r"]
+                root["admins"] = sorted(set(root["admins"]) | set(rr.get("admins", [])))
+                root["members"] = sorted(set(root["members"]) | set(rr.get("members", [])))
+                for k, v in (rr.get("names") or {}).items():
+                    root["names"].setdefault(k, v)
+                for k, v in (rr.get("invites") or {}).items():
+                    root["invites"].setdefault(k, v)
+                queue += [m for m in root["members"] if m not in done]
+            if restored:
+                log.info("Restored a portfolio from the Telegram backup (%d holdings)",
+                         len(root["users"][str(uid)].get("holdings", {})))
+        if self.brokers:
+            self.brokers._migrate()
+        self.store.save()
+        self._backup_dirty.clear()
 
-    def schedule_backup(self):
+    def schedule_backup(self, uid=None):
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
-        self._backup_dirty = True
+        uid = str(uid or self.store.uid)
+        self._backup_dirty.add(uid)
+        admins = self.store.root.get("admins") or []
+        if admins:
+            self._backup_dirty.add(str(admins[0]))      # membership lives in the owner's backup
         if self._backup_task and not self._backup_task.done():
             return
         self._backup_task = loop.create_task(self._backup_loop())
 
     async def _backup_loop(self):
-        while getattr(self, "_backup_dirty", False):
-            self._backup_dirty = False
+        while self._backup_dirty:
             await asyncio.sleep(3)      # group quick changes into one edit
-            try:
-                await self._write_backup()
-            except Exception:  # noqa: BLE001
-                log.exception("backup failed")
+            todo, self._backup_dirty = set(self._backup_dirty), set()
+            for uid in todo:
+                try:
+                    await self._write_backup(uid)
+                except Exception:  # noqa: BLE001
+                    log.exception("backup failed")
 
-    async def _write_backup(self):
-        owners = self.owners()
-        if not owners:
+    async def _write_backup(self, uid: str):
+        try:
+            chat_id = int(uid)
+        except ValueError:
             return
-        d = self.store.data
-        body = json.dumps({"o": owners, "h": d["holdings"], "w": d["watchlist"], "a": d["alerts"],
-                           "s": d.get("settings", {}), "l": d.get("lots", {}), "t": d.get("trades", []),
-                           "k": d.get("angel_tokens", {})}, separators=(",", ":"))
+        if not self.store.is_member(chat_id) or uid not in self.store.root["users"]:
+            return
+        body = self._backup_body(uid)
         text = self.BACKUP_HEAD + "\n\n" + body
-        if text == self._backup_text:
+        if text == self._backup_text.get(uid):
             return
+        ud = self.store.root["users"][uid]
         if len(text) > 4000:
-            return await self._write_backup_file(owners[0], body, text)
-        mid = d.get("backup_msg_id")
+            return await self._write_backup_file(uid, chat_id, body, text)
+        mid = ud.get("backup_msg_id")
         if mid:
             r = await self.client.post(f"{self.api}/editMessageText",
-                                       json={"chat_id": owners[0], "message_id": mid, "text": text})
+                                       json={"chat_id": chat_id, "message_id": mid, "text": text})
             res = r.json()
             if res.get("ok") or "not modified" in str(res.get("description")):
-                self._backup_text = text
+                self._backup_text[uid] = text
                 return
-        msg = await self.call("sendMessage", chat_id=owners[0], text=text, disable_notification=True)
+        msg = await self.call("sendMessage", chat_id=chat_id, text=text, disable_notification=True)
         if msg:
-            d["backup_msg_id"] = msg["message_id"]
-            self._backup_text = text
-            await self.call("pinChatMessage", chat_id=owners[0], message_id=msg["message_id"],
+            ud["backup_msg_id"] = msg["message_id"]
+            self._backup_text[uid] = text
+            await self.call("pinChatMessage", chat_id=chat_id, message_id=msg["message_id"],
                             disable_notification=True)
 
-    async def _write_backup_file(self, chat_id, body, text):
+    async def _write_backup_file(self, uid, chat_id, body, text):
         """Big portfolios don't fit in one message, so the backup becomes a pinned JSON file."""
         files = {"document": ("stockpulse-backup.json", body.encode(), "application/json")}
         data = {"chat_id": str(chat_id), "disable_notification": "true",
@@ -1098,9 +1553,21 @@ class Bot:
             return
         if not msg:
             return
-        old = self.store.data.get("backup_msg_id")
-        self.store.data["backup_msg_id"] = msg["message_id"]
-        self._backup_text = text
+        ud = self.store.root["users"][uid]
+        old = ud.get("backup_msg_id")
+        ud["backup_msg_id"] = msg["message_id"]
+        self._backup_text[uid] = text
         await self.call("pinChatMessage", chat_id=chat_id, message_id=msg["message_id"], disable_notification=True)
         if old:
             await self.call("deleteMessage", chat_id=chat_id, message_id=old)
+
+    def angel_settings_text(self) -> str:
+        import os
+        from .sources.angel import _normalise_env
+        _normalise_env()
+        keys = ["ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET"]
+        seen = [k for k in keys if os.getenv(k, "").strip()]
+        if not seen:
+            return ""
+        lines = ["\n<b>Angel One server settings</b>"] + [f"{'✅' if k in seen else '❌ missing'} {k}" for k in keys]
+        return "\n".join(lines)

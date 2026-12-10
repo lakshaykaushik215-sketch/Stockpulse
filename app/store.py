@@ -1,4 +1,12 @@
-"""Your portfolio, watchlist and alerts, saved to data/state.json."""
+"""Portfolios, watchlists, alerts and settings for every bot user, saved to data/state.json.
+
+Each Telegram user has their own section under "users". Code reads and writes the
+*current* user's section through `store.data`, `store.holdings` etc.; the current user
+is set per request/task with `store.as_user(chat_id)` (a context variable, so concurrent
+requests for different people never mix).
+"""
+import contextlib
+import contextvars
 import json
 import threading
 import time
@@ -6,8 +14,7 @@ import time
 from .config import DATA_DIR
 
 PATH = DATA_DIR / "state.json"
-DEFAULT = {
-    "owner_chat_ids": [],
+USER_DEFAULT = {
     "holdings": {},          # symbol -> {"qty": float, "avg": float}
     "watchlist": ["^NSEI", "^BSESN", "^NSEBANK"],
     "alerts": [],            # {"id", "symbol", "op": "above"/"below", "price", "chat_id"}
@@ -16,24 +23,118 @@ DEFAULT = {
     "settings": {"updates": "hourly", "move_pct": None},
     "lots": {},              # symbol -> [{"qty", "price", "date" (YYYY-MM-DD or None)}], oldest first
     "trades": [],            # sells: {"symbol","qty","price","date","cost","st","lt","unknown"}
+    "last_verdicts": {},
 }
+ROOT_DEFAULT = {"version": 2, "users": {}, "admins": [], "members": [], "names": {}, "invites": {},
+                "angel_tokens": {}, "broker_creds": {}, "login_states": {}, "isins": {}}
+USER_KEYS = set(USER_DEFAULT) | {"backup_msg_id", "synced"}
+_current: contextvars.ContextVar[str | None] = contextvars.ContextVar("stockpulse_user", default=None)
+
+
+def _fresh_user() -> dict:
+    return json.loads(json.dumps(USER_DEFAULT))
 
 
 class Store:
     def __init__(self):
         self._lock = threading.Lock()
-        self.on_change = None      # set by the bot to back up the portfolio to Telegram
-        self.data = json.loads(json.dumps(DEFAULT))
+        self.on_change = None      # set by the bot: on_change(user_id) backs that user up to Telegram
+        self.root = json.loads(json.dumps(ROOT_DEFAULT))
         if PATH.exists():
-            self.data.update(json.loads(PATH.read_text()))
+            self.root.update(json.loads(PATH.read_text()))
+        self._migrate()
 
-    def save(self):
+    def _migrate(self):
+        """v1 files held one person's data at the top level: move it under that person."""
+        r = self.root
+        if "holdings" in r or "owner_chat_ids" in r:
+            owners = r.pop("owner_chat_ids", []) or []
+            uid = str(owners[0]) if owners else "_default"
+            user = _fresh_user()
+            for k in list(r):
+                if k in USER_KEYS:
+                    user[k] = r.pop(k)
+            r["users"].setdefault(uid, {}).update(user)
+            r["admins"] = sorted(set(r.get("admins", [])) | set(owners))
+            r["members"] = sorted(set(r.get("members", [])) | set(owners))
+        for k, v in ROOT_DEFAULT.items():
+            r.setdefault(k, json.loads(json.dumps(v)))
+
+    # ---- who is the current user ----
+    @contextlib.contextmanager
+    def as_user(self, chat_id):
+        tok = _current.set(str(chat_id))
+        try:
+            yield
+        finally:
+            _current.reset(tok)
+
+    def use(self, chat_id):
+        """Set the current user for the rest of this task."""
+        _current.set(str(chat_id))
+
+    @property
+    def uid(self) -> str:
+        u = _current.get()
+        if u:
+            return u
+        admins = self.root.get("admins") or []
+        return str(admins[0]) if admins else "_default"
+
+    @property
+    def chat_id(self) -> int | None:
+        try:
+            return int(self.uid)
+        except ValueError:
+            return None
+
+    @property
+    def data(self) -> dict:
+        users = self.root["users"]
+        if self.uid not in users and "_default" in users and self.uid != "_default" and \
+                str(self.uid) in map(str, self.root.get("admins", [])):
+            users[self.uid] = users.pop("_default")      # first owner claims data made before /start
+        u = users.setdefault(self.uid, _fresh_user())
+        for k, v in USER_DEFAULT.items():
+            if k not in u:
+                u[k] = json.loads(json.dumps(v))
+        return u
+
+    def all_users(self) -> list[int]:
+        return sorted(set(self.root["members"]) | set(self.root["admins"]))
+
+    # ---- membership ----
+    def is_admin(self, chat_id) -> bool:
+        return int(chat_id) in self.root["admins"]
+
+    def is_member(self, chat_id) -> bool:
+        return int(chat_id) in self.root["members"] or self.is_admin(chat_id)
+
+    def add_member(self, chat_id, name: str = "", admin: bool = False):
+        cid = int(chat_id)
+        if cid not in self.root["members"]:
+            self.root["members"].append(cid)
+        if admin and cid not in self.root["admins"]:
+            self.root["admins"].append(cid)
+        if name:
+            self.root["names"][str(cid)] = name
+        self.save(str(cid))
+
+    def remove_member(self, chat_id) -> bool:
+        cid = int(chat_id)
+        if cid not in self.root["members"] or cid in self.root["admins"]:
+            return False
+        self.root["members"].remove(cid)
+        self.save()
+        return True
+
+    def save(self, uid: str | None = None):
         with self._lock:
             tmp = PATH.with_suffix(".tmp")
-            tmp.write_text(json.dumps(self.data, indent=2))
+            tmp.write_text(json.dumps(self.root, indent=1))
             tmp.replace(PATH)
         if self.on_change:
-            self.on_change()
+            self.on_change(uid or self.uid)
 
     # ---- holdings ----
     @property
@@ -166,7 +267,11 @@ class Store:
         return len(self.data["alerts"]) < before
 
     def tracked_symbols(self) -> set[str]:
-        return set(self.holdings) | set(self.watchlist) | {a["symbol"] for a in self.data["alerts"]}
+        """Symbols any user needs refreshed."""
+        out: set[str] = set()
+        for u in self.root["users"].values():
+            out |= set(u.get("holdings", {})) | set(u.get("watchlist", [])) | {a["symbol"] for a in u.get("alerts", [])}
+        return out
 
 
 def portfolio_summary(store: Store, quotes: dict) -> dict:

@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 
 import hmac
+import html
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
@@ -27,38 +28,78 @@ class Holding(BaseModel):
 
 def create_app(engine: PriceEngine, store: Store) -> FastAPI:
     app = FastAPI(title="StockPulse", docs_url=None, redoc_url=None, openapi_url=None)
-    key = config.dashboard_key()
+    legacy = config.dashboard_key()
     LOCKED = """<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
     <title>StockPulse</title></head><body style="font:17px system-ui;padding:32px;max-width:520px;margin:auto">
     <h2>StockPulse is running</h2><p>This dashboard is private. Open your Telegram bot and send
     <b>/web</b> to get your personal link.</p></body></html>"""
 
-    def authorised(query_key: str | None, cookie_key: str | None) -> bool:
-        if not key:
-            return True
-        return any(k and hmac.compare_digest(k, key) for k in (query_key, cookie_key))
+    def who(*keys) -> str | None:
+        """The user a dashboard key belongs to ("" = no lock, None = not allowed)."""
+        if not legacy:
+            return ""
+        for k in keys:
+            if not k:
+                continue
+            if hmac.compare_digest(k, legacy):
+                return str(store.root["admins"][0]) if store.root.get("admins") else ""
+            for u in store.all_users():
+                if hmac.compare_digest(k, config.dashboard_key(str(u))):
+                    return str(u)
+        return None
 
     @app.middleware("http")
     async def guard(request: Request, call_next):
-        if request.url.path == "/healthz" or authorised(request.query_params.get("key"), request.cookies.get("sp_key")):
+        path = request.url.path
+        if path == "/healthz" or path.startswith("/broker/"):
+            return await call_next(request)
+        qk = request.query_params.get("key")
+        uid = who(qk, request.cookies.get("sp_key"))
+        if uid is not None:
+            if uid:
+                store.use(uid)
             resp = await call_next(request)
-            if key and request.query_params.get("key") == key:
-                resp.set_cookie("sp_key", key, max_age=365 * 86400, httponly=True, samesite="lax",
+            if legacy and qk and who(qk) is not None:
+                resp.set_cookie("sp_key", qk, max_age=365 * 86400, httponly=True, samesite="lax",
                                 secure=request.url.scheme == "https" or bool(config.PUBLIC_URL))
             return resp
-        if request.url.path == "/":
+        if path == "/":
             return HTMLResponse(LOCKED, status_code=401)
         return JSONResponse({"detail": "Open the dashboard link from your bot (/web)"}, status_code=401)
+
+    def page(title, msg):
+        return HTMLResponse(f"""<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+        <title>StockPulse</title></head><body style="font:18px system-ui;padding:32px;max-width:520px;margin:auto">
+        <h2>{title}</h2><p>{msg}</p></body></html>""")
+
+    @app.get("/broker/zerodha/callback")
+    async def zerodha_callback(request: Request):
+        from .brokers import BrokerError
+        p = request.query_params
+        if not engine.brokers:
+            return page("Not available", "Broker linking is off.")
+        if p.get("status") != "success" or not p.get("request_token"):
+            return page("Login cancelled", "Zerodha didn't finish the login. Send /login in the bot to try again.")
+        try:
+            await engine.brokers.finish_zerodha(p.get("state", ""), p["request_token"])
+        except BrokerError as e:
+            return page("Couldn't log in", html.escape(str(e)))
+        except Exception as e:  # noqa: BLE001
+            return page("Couldn't log in", "Zerodha didn't respond (" + html.escape(e.__class__.__name__)
+                        + "). Send /login in the bot to try again.")
+        return page("✅ Logged in to Zerodha", "All set for today. You can close this page and go back to Telegram.")
 
     @app.get("/healthz")
     async def healthz():
         return {"ok": True}
 
     def snapshot() -> dict:
-        quotes = {s: q.to_dict() | {"label": display_symbol(s)} for s, q in engine.quotes.items()}
+        view = engine.quotes
+        mine = engine.user_symbols(store.uid) | set(config.INDICES)
+        quotes = {s: view[s].to_dict() | {"label": display_symbol(s)} for s in mine if s in view}
         return {"type": "tick", "ts": time.time(), "source": engine.source.name,
                 "interval": engine.interval, "cycle_ms": engine.last_cycle_ms,
-                "health": engine.source.health(),
+                "health": engine.health(),
                 "quotes": quotes, "portfolio": portfolio_summary(store, engine.quotes),
                 "watchlist": store.watchlist, "indices": list(config.INDICES)}
 
@@ -131,9 +172,12 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
 
     @app.websocket("/ws")
     async def ws(sock: WebSocket):
-        if not authorised(sock.query_params.get("key"), sock.cookies.get("sp_key")):
+        uid = who(sock.query_params.get("key"), sock.cookies.get("sp_key"))
+        if uid is None:
             await sock.close(code=4401)
             return
+        if uid:
+            store.use(uid)
         await sock.accept()
         sub = engine.subscribe()
         try:

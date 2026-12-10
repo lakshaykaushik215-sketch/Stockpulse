@@ -88,7 +88,12 @@ async def keep_awake():
 async def main():
     source_name = "mock" if "--demo" in sys.argv else config.DATA_SOURCE
     store = Store()
-    engine = PriceEngine(make_source(source_name, store), store, config.POLL_INTERVAL)
+    brokers = None
+    if source_name != "mock":
+        from app.brokers import BrokerPool
+        from app.crypto import Crypto
+        brokers = BrokerPool(store, Crypto())
+    engine = PriceEngine(make_source(source_name, store), store, config.POLL_INTERVAL, brokers=brokers)
     app = create_app(engine, store)
     server = uvicorn.Server(uvicorn.Config(app, host=config.WEB_HOST, port=config.WEB_PORT,
                                            log_level="warning"))

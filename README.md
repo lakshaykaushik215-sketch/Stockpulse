@@ -89,6 +89,32 @@ With an Angel One account the bot gets live exchange prices instead of Yahoo's d
 
 Charts, search, analyst data and news still come from Yahoo and Google News.
 
+## Friends and family: everyone gets their own portfolio
+
+The first person to message the bot is its owner. The owner sends `/invite` to get a one-time
+link (valid 7 days) for a friend. Each person has their own private portfolio, alerts, settings,
+dashboard link (`/web`) and backup (pinned in their own chat). `/users` lists everyone and
+`/removeuser ID` removes someone.
+
+## Link your own broker: Angel One, Zerodha, Upstox or Groww
+
+Send `/connect` and pick your broker. The bot walks you through it, deletes every message that
+holds a secret, and stores the details encrypted. Your holdings come into your portfolio, and are
+synced again at 8:35 AM and 3:45 PM on trading days (or any time with `/sync`). Buys and sells
+it spots are recorded for the tax report.
+
+| Broker | Portfolio sync | Live prices | Daily login | Cost |
+|---|---|---|---|---|
+| Angel One | yes | yes | no (automatic with TOTP) | free SmartAPI app |
+| Upstox | yes | yes | no (Analytics Token lasts 1 year) | free |
+| Zerodha | yes | only with the paid Kite Connect plan | yes, tap the link the bot sends each morning (`/login`) | Personal app is free |
+| Groww | yes | yes | no (automatic with TOTP) | needs Groww's paid Trading API subscription |
+| Others | send your holdings file (CSV/Excel) | free feed | no | free |
+
+Zerodha's redirect URL is `https://<your-app>.onrender.com/broker/zerodha/callback`. Upstox and
+Angel One need the server IPs `74.220.52.173` and `74.220.60.219` in the app's allowed IPs.
+People without a linked broker get the free Yahoo prices.
+
 ## Sells, profit and tax
 
 - `/buy INFY 10 1540 2024-03-15`: buy with a date (needed to know short vs long term)

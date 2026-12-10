@@ -34,15 +34,17 @@ WEB_PORT = int(os.getenv("PORT") or os.getenv("WEB_PORT", "8000"))
 ALERT_MOVE_PCT = float(os.getenv("ALERT_MOVE_PCT", "2"))
 NEWS_PUSH_MINUTES = float(os.getenv("NEWS_PUSH_MINUTES", "15"))
 
-def dashboard_key() -> str:
-    """Secret that unlocks the online dashboard. Empty means no lock (local use)."""
+def dashboard_key(uid: str | None = None) -> str:
+    """Secret that unlocks a person's online dashboard. Empty means no lock (local use).
+    Each user gets their own key; the key with no user is the original owner link."""
     import hashlib
-    if os.getenv("DASHBOARD_KEY"):
-        return os.environ["DASHBOARD_KEY"]
-    if not CLOUD:
+    if not CLOUD and not os.getenv("DASHBOARD_KEY"):
         return ""
-    seed = TELEGRAM_BOT_TOKEN or os.getenv("RENDER_SERVICE_ID", "stockpulse")
-    return hashlib.sha256(("stockpulse-web:" + seed).encode()).hexdigest()[:24]
+    if os.getenv("DASHBOARD_KEY") and uid is None:
+        return os.environ["DASHBOARD_KEY"]
+    seed = os.getenv("DASHBOARD_KEY") or TELEGRAM_BOT_TOKEN or os.getenv("RENDER_SERVICE_ID") or "stockpulse"
+    tag = "stockpulse-web:" + seed + ("" if uid is None else f":user:{uid}")
+    return hashlib.sha256(tag.encode()).hexdigest()[:24]
 
 
 INDICES = {"^NSEI": "NIFTY 50", "^BSESN": "SENSEX", "^NSEBANK": "BANK NIFTY"}

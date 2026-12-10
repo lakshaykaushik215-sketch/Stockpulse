@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import time
+from collections import ChainMap
 
 from .models import Quote
 from .sources.base import PriceSource
@@ -11,33 +12,83 @@ log = logging.getLogger(__name__)
 
 
 class PriceEngine:
-    def __init__(self, source: PriceSource, store: Store, interval: float = 1.0):
+    """Keeps two price books: the shared free feed (Yahoo) and live broker prices fetched
+    with each linked person's own account (Angel One, Upstox, Groww, Zerodha with market data).
+    `engine.quotes` shows the current user's view: their broker's prices if their account
+    gives live prices, otherwise Yahoo."""
+
+    def __init__(self, source: PriceSource, store: Store, interval: float = 1.0, brokers=None):
         self.source = source
         self.store = store
         self.interval = interval
-        self.quotes: dict[str, Quote] = {}
-        self.extra: dict[str, float] = {}       # symbols viewed recently -> last viewed time
+        self.brokers = brokers                       # BrokerPool or None
+        self.yahoo_quotes: dict[str, Quote] = {}
+        self.broker_quotes: dict[str, Quote] = {}
+        self.names: dict[str, str] = {}
+        self.extra: dict[tuple[str, str], float] = {}   # (user, symbol) viewed recently -> time
         self._subs: set[asyncio.Queue] = set()
         self.last_cycle_ms = 0
         self.records: dict[str, dict] = {}       # symbol -> {"ath", "ath_date", "high52", "_fetched"}
         self.events: list[dict] = []             # new highs, consumed by the bot
+        self._linked: set[str] = set()
 
-    # Symbols we keep refreshing: holdings + watchlist + alerts + anything viewed in the last 10 min
+    # ---- per-user view ----
+    def is_linked(self, uid: str | None = None) -> bool:
+        return str(uid or self.store.uid) in self._linked if self.brokers else False
+
+    @property
+    def quotes(self):
+        if self.is_linked():
+            return ChainMap(self.broker_quotes, self.yahoo_quotes)
+        return self.yahoo_quotes
+
+    def source_for(self, uid: str, sym: str) -> str:
+        return "broker" if self.is_linked(uid) and sym in self.broker_quotes else "yahoo"
+
+    def health(self) -> dict:
+        if self.is_linked():
+            c = self.brokers.client_for(self.store.uid)
+            if c:
+                h = c.health()
+                if h["error"]:
+                    h["mode"] = f"{c.label} not working, showing Yahoo prices"
+                return h
+        return self.source.health()
+
+    # ---- which symbols to refresh ----
+    def user_symbols(self, uid: str) -> set[str]:
+        u = self.store.root["users"].get(str(uid), {})
+        now = time.time()
+        extra = {s for (who, s), t in self.extra.items() if who == str(uid) and now - t < 600}
+        return set(u.get("holdings", {})) | set(u.get("watchlist", [])) | \
+            {a["symbol"] for a in u.get("alerts", [])} | extra
+
     def symbols(self) -> list[str]:
         now = time.time()
-        self.extra = {s: t for s, t in self.extra.items() if now - t < 600}
-        return sorted(self.store.tracked_symbols() | set(self.extra))
+        self.extra = {k: t for k, t in self.extra.items() if now - t < 600}
+        return sorted(self.store.tracked_symbols() | {s for (_, s) in self.extra})
 
     def touch(self, sym: str):
-        self.extra[sym] = time.time()
+        self.extra[(self.store.uid, sym)] = time.time()
 
     async def get(self, sym: str) -> Quote | None:
-        """Quote for any symbol; starts tracking it if new."""
+        """Quote for any symbol in the current user's view; starts tracking it if new."""
         self.touch(sym)
-        if sym not in self.quotes:
+        view = self.quotes
+        if sym in view and (not self.is_linked() or sym in self.broker_quotes):
+            return view[sym]
+        if self.is_linked():
+            c = self.brokers.client_for(self.store.uid)
+            if c:
+                got = await c.fetch_quotes([sym], self.names)
+                if sym in got:
+                    self.broker_quotes[sym] = got[sym]
+                    return got[sym]
+        if sym not in self.yahoo_quotes:
             got = await self.source.fetch_quotes([sym])
             if sym in got:
-                self.quotes[sym] = got[sym]
+                self.yahoo_quotes[sym] = got[sym]
+                self.names.setdefault(sym, got[sym].name)
         return self.quotes.get(sym)
 
     def subscribe(self) -> asyncio.Queue:
@@ -48,7 +99,71 @@ class PriceEngine:
     def unsubscribe(self, q):
         self._subs.discard(q)
 
-    def _track_highs(self, sym: str, q: Quote, old: Quote | None):
+    async def _refresh(self):
+        users = [str(u) for u in self.store.all_users()] or [self.store.uid]
+        linked = set(self.brokers.live_users()) if self.brokers else set()
+        self._linked = linked
+        need = {u: self.user_symbols(u) for u in users}
+        yahoo_need: set[str] = set()
+        for u in users:
+            if u not in linked:
+                yahoo_need |= need[u]
+        # Each linked person's own session fetches their symbols (shared symbols fetched once)
+        assigned: dict[str, set[str]] = {}
+        taken: set[str] = set()
+        for u in sorted(linked):
+            mine = need.get(u, set()) - taken
+            assigned[u] = mine
+            taken |= mine
+        fresh_broker: dict[str, Quote] = {}
+        if assigned:
+            results = await asyncio.gather(*(self.brokers.client_for(u).fetch_quotes(sorted(s), self.names)
+                                             for u, s in assigned.items() if s and self.brokers.client_for(u)),
+                                           return_exceptions=True)
+            for r in results:
+                if isinstance(r, dict):
+                    fresh_broker.update(r)
+            missed = taken - set(fresh_broker)
+            yahoo_need |= missed                             # fallback for anything the broker couldn't give
+            for sym in missed:
+                self.broker_quotes.pop(sym, None)
+            for u in assigned:
+                c = self.brokers.clients.get(u)
+                if c is not None and c.creds.get("quotes_ok") is False and not getattr(c, "_saved_flag", False):
+                    c._saved_flag = True
+                    self.brokers.persist(u, c)
+        fresh_yahoo = await self.source.fetch_quotes(sorted(yahoo_need)) if yahoo_need else {}
+        for book, fresh, src in ((self.broker_quotes, fresh_broker, "broker"), (self.yahoo_quotes, fresh_yahoo, "yahoo")):
+            for sym, q in fresh.items():
+                old = book.get(sym)
+                if old is not q:
+                    if sym in self.names and src == "broker":
+                        q.name = self.names[sym]
+                    if old and q.price > old.price:
+                        q.tick = "up"
+                    elif old and q.price < old.price:
+                        q.tick = "down"
+                    self._track_highs(sym, q, old, src)
+                book[sym] = q
+                if src == "yahoo":
+                    self.names.setdefault(sym, q.name)
+        missing_names = [s for s in fresh_broker if s not in self.names]
+        if missing_names and not getattr(self, "_naming", False):
+            asyncio.create_task(self._fill_names(missing_names[:20]))
+        return {**fresh_yahoo, **fresh_broker}
+
+    async def _fill_names(self, syms):
+        self._naming = True
+        try:
+            got = await self.source.fetch_quotes(syms)
+            for s, q in got.items():
+                self.names[s] = q.name
+                if s in self.broker_quotes:
+                    self.broker_quotes[s].name = q.name
+        finally:
+            self._naming = False
+
+    def _track_highs(self, sym: str, q: Quote, old: Quote | None, src: str = "yahoo"):
         """Record the exact time of each new day high, and spot new 52-week / all-time highs."""
         ts = q.market_time or time.time()
         if q.price > q.high:
@@ -60,17 +175,17 @@ class PriceEngine:
             q.high_time = old.high_time
             if q.high > old.high:
                 q.high_time = ts
-                self.events.append({"kind": "day", "symbol": sym, "price": q.high, "time": ts, "prev": old.high})
+                self.events.append({"kind": "day", "src": src, "symbol": sym, "price": q.high, "time": ts, "prev": old.high})
         elif q.price >= q.high and q.high:
             q.high_time = ts
         rec = self.records.get(sym)
         if rec:
             q.ath, q.ath_date, q.high52 = rec.get("ath", 0), rec.get("ath_date", 0), rec.get("high52", 0)
             if rec.get("high52") and q.high > rec["high52"] and same_day:
-                self.events.append({"kind": "52w", "symbol": sym, "price": q.high, "time": ts, "prev": rec["high52"]})
+                self.events.append({"kind": "52w", "src": src, "symbol": sym, "price": q.high, "time": ts, "prev": rec["high52"]})
                 rec["high52"] = q.high52 = q.high
             if rec.get("ath") and q.high > rec["ath"] and same_day:
-                self.events.append({"kind": "ath", "symbol": sym, "price": q.high, "time": ts, "prev": rec["ath"]})
+                self.events.append({"kind": "ath", "src": src, "symbol": sym, "price": q.high, "time": ts, "prev": rec["ath"]})
                 rec["ath"], rec["ath_date"] = q.high, ts
                 q.ath, q.ath_date = q.high, ts
         del self.events[:-500]
@@ -88,10 +203,11 @@ class PriceEngine:
                     log.debug("records %s: %s", sym, e)
                     got = {}
                 if got:
-                    q = self.quotes.get(sym)
-                    if q:   # a high made earlier today counts too
+                    books = [b[sym] for b in (self.yahoo_quotes, self.broker_quotes) if sym in b]
+                    for q in books:   # a high made earlier today counts too
                         got["high52"] = max(got.get("high52", 0), q.high)
-                        got["ath"] = max(got.get("ath", 0), got["high52"])
+                    got["ath"] = max(got.get("ath", 0), got.get("high52", 0))
+                    for q in books:
                         q.ath, q.ath_date, q.high52 = got["ath"], got.get("ath_date", 0), got["high52"]
                     self.records[sym] = got | {"_fetched": time.time()}
                 await asyncio.sleep(0.5)
@@ -101,21 +217,11 @@ class PriceEngine:
         asyncio.create_task(self.refresh_records())
         while True:
             t0 = time.time()
-            syms = self.symbols()
             try:
-                fresh = await self.source.fetch_quotes(syms) if syms else {}
+                fresh = await self._refresh()
             except Exception as e:  # noqa: BLE001
-                log.warning("price refresh failed: %s", e)
+                log.exception("price refresh failed: %s", e)
                 fresh = {}
-            for sym, q in fresh.items():
-                old = self.quotes.get(sym)
-                if old is not q:
-                    if old and q.price > old.price:
-                        q.tick = "up"
-                    elif old and q.price < old.price:
-                        q.tick = "down"
-                    self._track_highs(sym, q, old)
-                self.quotes[sym] = q
             self.last_cycle_ms = int((time.time() - t0) * 1000)
             for sub in list(self._subs):
                 if sub.full():
