@@ -1,0 +1,18 @@
+STOCKPULSE - START HERE
+
+1. Double-click run.bat
+   (first time only: it installs things for about a minute)
+
+2. When the black window says "Bot token:", right-click to paste
+   your token from BotFather and press Enter.
+   No token yet? Just press Enter. The website still works.
+
+3. Your browser opens the dashboard. In Telegram, open your bot
+   and send /start.
+
+Keep the black window open while you use it.
+To change the token later: double-click set-token.bat
+Something not working? Double-click check.bat and send what it shows.
+
+Need Python? https://www.python.org/downloads/
+(tick "Add python.exe to PATH" when installing)

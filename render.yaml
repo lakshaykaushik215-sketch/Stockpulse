@@ -1,0 +1,14 @@
+# One-tap deploy to Render's free plan.
+services:
+  - type: web
+    name: stockpulse
+    runtime: python
+    plan: free
+    region: singapore
+    buildCommand: pip install -r requirements.txt
+    startCommand: python main.py --no-browser
+    healthCheckPath: /healthz
+    autoDeployTrigger: commit
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false

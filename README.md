@@ -1,1 +1,96 @@
-# Stockpulse
+# StockPulse
+
+A personal, Tickertape-style tracker for Indian stocks (NSE/BSE): a **live website** and a **Telegram bot**, both fed by one price engine that refreshes every second.
+
+## What it does
+
+**Website** (http://localhost:8000)
+- Scrolling ticker tape with Nifty 50, Sensex, Bank Nifty, your holdings and watchlist
+- Portfolio summary: current value, invested, today's P&L, total P&L
+- Holdings table that flashes green/red on every up or down tick
+- Search any NSE/BSE stock and see its live price, day range and intraday chart
+- Add or remove holdings and watchlist stocks right from the page
+- News feed for the stocks you hold, or for any selected stock
+
+**Telegram bot**
+
+| Command | What it does |
+|---|---|
+| `/p RELIANCE` (or just type `reliance`) | Live quote, with your P&L if you hold it |
+| `/live RELIANCE` · `/live portfolio` | A message that keeps updating for 5 minutes (`/stop` to end) |
+| `/portfolio` | Holdings, today's change and total P&L |
+| `/buy INFY 10 1540` · `/sell INFY 5` | Add or remove shares (price is optional on buy) |
+| `/watch TCS` · `/unwatch TCS` · `/watchlist` | Watchlist |
+| `/alert TCS above 3600` · `/alerts` · `/delalert ID` | Price alerts |
+| `/news` · `/news HDFCBANK` | Latest news for your holdings or for one stock |
+| `/market` | Indices plus top gainers and losers you track |
+| `/search tata motors` | Find a symbol |
+| `/status` | Check the price feed is working |
+
+It also messages you on its own when:
+- a price alert is hit,
+- a holding moves sharply (every 2% by default, set with `ALERT_MOVE_PCT`),
+- fresh news appears for a stock you hold (checked every 15 minutes).
+
+The bot and website share the same portfolio (`data/state.json`), so a stock you add in one shows up in the other.
+
+## Run it online (phone only, free)
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/lakshaykaushik215-sketch/stockpulse)
+
+1. Tap **Deploy to Render** above and sign in (Sign in with GitHub is easiest).
+2. Render shows a form. Paste your BotFather token into **TELEGRAM_BOT_TOKEN** and tap **Deploy Blueprint** (or **Apply**). The first build takes 3 to 5 minutes.
+3. In Telegram, open your bot and send `/start`, then `/web` for your private dashboard link.
+
+Online notes:
+- Runs on Render's free plan in Singapore. The app visits itself every 10 minutes so the free server doesn't fall asleep.
+- Free servers lose their files on restart, so your portfolio, watchlist and alerts are also saved as a pinned message in your bot chat and restored automatically. Don't delete or unpin that message.
+- The dashboard is locked. Only the link from `/web` opens it.
+
+## Run it on a Windows/Mac/Linux computer instead
+
+You need Python 3.10 or newer from https://www.python.org/downloads/ (on Windows, tick **"Add python.exe to PATH"** in the installer).
+
+1. **Unzip** the folder somewhere, for example your Desktop.
+2. **Start it**
+   - Windows: double-click `run.bat`
+   - Mac/Linux: `./run.sh`
+
+   The first run installs the packages (about a minute), then opens **http://localhost:8000** in your browser. The website works without Telegram.
+3. **Check it** (optional): double-click `check.bat` (or `./run.sh check`). It tests Yahoo prices, news and your Telegram token, and says exactly what's wrong if something fails.
+4. **Add the Telegram bot**: the first time `run.bat` starts, it asks for your bot token right in the window. Right-click to paste the token from BotFather and press Enter (or just press Enter to skip). To change it later, double-click `set-token.bat`. Then open your bot in Telegram and send `/start`. The first chat that does this becomes the owner; everyone else is refused.
+
+   To get a token: in Telegram open the verified **@BotFather** (blue tick), tap **Start**, send `/newbot`, send any name, then a username ending in `bot`. It replies with a token like `7123456789:AAH4x...`.
+
+If BotFather doesn't reply: make sure you tapped **Start**, that you're on the verified `@BotFather`, and wait a minute; it sometimes lags. Telegram also limits how many bots one account can make in a short time.
+
+Market closed? Run `run.bat --demo` or `./run.sh --demo` to see everything moving with simulated prices.
+
+The bot uses long polling, so it works from your own PC with no public server. It only runs while the program is running. To keep it on 24/7, run it on an always-on machine or a small cloud VM.
+
+## About "per second" prices
+
+The engine refreshes every second (`POLL_INTERVAL=1`). The current source is **Yahoo Finance's free feed**: no account needed, but NSE/BSE prices there can lag the exchange by a few seconds up to a few minutes, and Yahoo sometimes rate-limits (the app pauses for 15 seconds and carries on). The website shows a red banner and `/status` explains if prices stop updating. The website shows each stock's last trade time so you can see how fresh it is.
+
+For true tick-by-tick data, plug in a broker API. Every price source implements the small interface in `app/sources/base.py` (`fetch_quotes`, `search`, `intraday`). Add a file such as `app/sources/upstox.py`, register it in `app/sources/__init__.py`, and set `DATA_SOURCE=upstox`. Good options:
+- **Upstox API**: free for Upstox account holders
+- **Angel One SmartAPI**: free for Angel One account holders
+- **Zerodha Kite Connect**: paid monthly plan
+
+## Project layout
+
+```
+main.py               starts the price engine, website and bot
+app/config.py         settings from .env, symbol helpers (RELIANCE -> RELIANCE.NS)
+app/engine.py         1-second refresh loop, up/down tick detection, fan-out
+app/sources/          yahoo.py (free), mock.py (demo), base.py (broker interface)
+app/store.py          portfolio, watchlist, alerts -> data/state.json
+app/news.py           stock news from Google News (India edition)
+app/bot.py            Telegram bot
+app/web.py            FastAPI website + WebSocket
+app/static/index.html dashboard
+```
+
+Symbols: plain names mean NSE (`INFY` becomes `INFY.NS`). Add `.BO` for BSE. `NIFTY`, `SENSEX` and `BANKNIFTY` work as shortcuts.
+
+*Not investment advice. Prices from free sources may be delayed or wrong, so check with your broker before trading.*

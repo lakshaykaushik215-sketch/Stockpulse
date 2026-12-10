@@ -1,0 +1,220 @@
+import asyncio
+import logging
+import time
+
+import httpx
+
+from ..models import Quote
+from .base import PriceSource
+
+log = logging.getLogger(__name__)
+UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0 Safari/537.36",
+      "Accept": "application/json,text/plain,*/*",
+      "Accept-Language": "en-IN,en;q=0.9"}
+HOSTS = ["https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"]
+
+
+class YahooSource(PriceSource):
+    """Free Yahoo Finance feed. NSE/BSE prices may lag the exchange.
+
+    Fast path: one batched /v7/finance/quote request for every symbol (needs a
+    cookie + "crumb", fetched automatically). If Yahoo refuses that, it falls back
+    to per-symbol /v8/finance/chart requests, spread out so we stay under the
+    rate limit.
+    """
+
+    name = "yahoo"
+
+    def __init__(self, concurrency: int = 6):
+        self.client = httpx.AsyncClient(headers=UA, timeout=10, follow_redirects=True)
+        self.sem = asyncio.Semaphore(concurrency)
+        self.crumb: str | None = None
+        self.crumb_failed_at = 0.0
+        self.backoff_until = 0.0
+        self.host_i = 0
+        self.last_fetch: dict[str, float] = {}
+        self.cache: dict[str, Quote] = {}
+        self.last_error = ""
+        self.last_ok = 0.0
+        self.mode = "starting"
+
+    @property
+    def host(self):
+        return HOSTS[self.host_i % len(HOSTS)]
+
+    def _fail(self, msg: str):
+        if msg != self.last_error:
+            log.warning("Yahoo: %s", msg)
+        self.last_error = msg
+
+    def _rate_limited(self):
+        self.backoff_until = time.time() + 15
+        self.host_i += 1           # try the other Yahoo host next time
+        self._fail("rate limited by Yahoo (HTTP 429), pausing 15 s")
+
+    # ---------- batched quotes with crumb ----------
+    async def _get_crumb(self) -> str | None:
+        if self.crumb:
+            return self.crumb
+        if time.time() - self.crumb_failed_at < 300:
+            return None
+        try:
+            await self.client.get("https://fc.yahoo.com", timeout=6)   # sets the session cookie (404 is normal)
+        except httpx.HTTPError:
+            pass
+        try:
+            r = await self.client.get(f"{self.host}/v1/test/getcrumb")
+            text = r.text.strip()
+            if r.status_code == 200 and text and "<" not in text and len(text) < 40:
+                self.crumb = text
+                log.info("Yahoo session ready (batched quotes)")
+                return text
+            if r.status_code == 429:
+                self._rate_limited()
+        except httpx.HTTPError as e:
+            self._fail(f"crumb request failed: {e!r}")
+        self.crumb_failed_at = time.time()
+        return None
+
+    async def _batch(self, symbols: list[str]) -> dict[str, Quote] | None:
+        crumb = await self._get_crumb()
+        if not crumb:
+            return None
+        out: dict[str, Quote] = {}
+        for i in range(0, len(symbols), 50):
+            chunk = symbols[i:i + 50]
+            try:
+                r = await self.client.get(f"{self.host}/v7/finance/quote",
+                                          params={"symbols": ",".join(chunk), "crumb": crumb})
+            except httpx.HTTPError as e:
+                self._fail(f"network error: {e!r}")
+                return out or None
+            if r.status_code == 429:
+                self._rate_limited()
+                return out or None
+            if r.status_code in (401, 403):
+                self.crumb = None          # session expired, get a new one next time
+                self.crumb_failed_at = 0
+                return out or None
+            if r.status_code != 200:
+                self._fail(f"quote request returned HTTP {r.status_code}")
+                return out or None
+            for m in (r.json().get("quoteResponse") or {}).get("result") or []:
+                if m.get("regularMarketPrice") is None:
+                    continue
+                q = Quote(
+                    symbol=m["symbol"],
+                    name=m.get("longName") or m.get("shortName") or m["symbol"],
+                    price=float(m["regularMarketPrice"]),
+                    prev_close=float(m.get("regularMarketPreviousClose") or 0),
+                    open=float(m.get("regularMarketOpen") or 0),
+                    high=float(m.get("regularMarketDayHigh") or 0),
+                    low=float(m.get("regularMarketDayLow") or 0),
+                    volume=int(m.get("regularMarketVolume") or 0),
+                    currency=m.get("currency") or "INR",
+                    market_time=float(m.get("regularMarketTime") or 0),
+                    market_state=m.get("marketState") or "",
+                )
+                out[q.symbol] = q
+        return out
+
+    # ---------- per-symbol chart fallback ----------
+    async def _chart(self, sym: str, interval: str, rng: str) -> dict | None:
+        if time.time() < self.backoff_until:
+            return None
+        async with self.sem:
+            try:
+                r = await self.client.get(f"{self.host}/v8/finance/chart/{sym}",
+                                          params={"interval": interval, "range": rng})
+            except httpx.HTTPError as e:
+                self._fail(f"network error: {e!r}")
+                return None
+        if r.status_code == 429:
+            self._rate_limited()
+            return None
+        if r.status_code != 200:
+            if r.status_code != 404:
+                self._fail(f"chart request returned HTTP {r.status_code}")
+            return None
+        res = (r.json().get("chart") or {}).get("result") or []
+        return res[0] if res else None
+
+    async def _one(self, sym: str) -> Quote | None:
+        res = await self._chart(sym, "1d", "1d")
+        if not res:
+            return None
+        m = res.get("meta", {})
+        price = m.get("regularMarketPrice")
+        if price is None:
+            return None
+        opens = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("open") or [None])
+        return Quote(
+            symbol=sym,
+            name=m.get("longName") or m.get("shortName") or sym,
+            price=float(price),
+            prev_close=float(m.get("chartPreviousClose") or m.get("previousClose") or 0),
+            open=float(opens[-1] or 0) if opens else 0.0,
+            high=float(m.get("regularMarketDayHigh") or 0),
+            low=float(m.get("regularMarketDayLow") or 0),
+            volume=int(m.get("regularMarketVolume") or 0),
+            currency=m.get("currency") or "INR",
+            market_time=float(m.get("regularMarketTime") or 0),
+        )
+
+    async def fetch_quotes(self, symbols):
+        if not symbols:
+            return {}
+        if time.time() < self.backoff_until:
+            return {s: self.cache[s] for s in symbols if s in self.cache}
+        got = await self._batch(symbols)
+        if got:
+            self.mode = "batched"
+        else:
+            # Fallback: at most ~5 chart requests per second, oldest symbols first.
+            self.mode = "per-stock"
+            now = time.time()
+            due = sorted(symbols, key=lambda s: self.last_fetch.get(s, 0))[:5]
+            for s in due:
+                self.last_fetch[s] = now
+            results = await asyncio.gather(*(self._one(s) for s in due))
+            got = {q.symbol: q for q in results if q}
+        if got:
+            self.last_ok = time.time()
+            self.last_error = ""
+            self.cache.update(got)
+        # Return everything we know, so stocks not refreshed this second keep their last price
+        return {s: self.cache[s] for s in symbols if s in self.cache}
+
+    def health(self) -> dict:
+        return {"source": self.name, "mode": self.mode, "last_ok": self.last_ok, "error": self.last_error}
+
+    async def search(self, query):
+        try:
+            r = await self.client.get(f"{self.host}/v1/finance/search",
+                                      params={"q": query, "quotesCount": 10, "newsCount": 0})
+            items = r.json().get("quotes", [])
+        except Exception as e:  # noqa: BLE001
+            self._fail(f"search failed: {e!r}")
+            return []
+        out = []
+        for it in items:
+            sym = it.get("symbol", "")
+            if not sym:
+                continue
+            out.append({"symbol": sym,
+                        "name": it.get("longname") or it.get("shortname") or sym,
+                        "exchange": it.get("exchDisp") or it.get("exchange", "")})
+        out.sort(key=lambda x: 0 if x["symbol"].endswith(".NS") else 1 if x["symbol"].endswith(".BO") else 2)
+        return out
+
+    async def intraday(self, symbol):
+        res = await self._chart(symbol, "5m", "1d")
+        if not res:
+            return []
+        ts = res.get("timestamp") or []
+        closes = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or [])
+        return [(t, c) for t, c in zip(ts, closes) if c is not None]
+
+    async def close(self):
+        await self.client.aclose()
