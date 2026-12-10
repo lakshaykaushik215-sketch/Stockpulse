@@ -99,12 +99,43 @@
   .fine { font-size: 11.5px; color: var(--muted); margin-top: 8px; }
   .banner { grid-column: 1 / -1; background: var(--up-bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; font-size: 13px; display: none; }
 
+  html, body { max-width: 100%; overflow-x: hidden; }
+  .scroll-x { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .show-xs { display: none; }
   @media (max-width: 900px) {
     main { grid-template-columns: 1fr; padding: 12px; }
     .stats { grid-template-columns: repeat(2, 1fr); }
     .hide-sm { display: none; }
     header { flex-wrap: wrap; }
     .status { margin-left: 0; }
+  }
+  /* phones */
+  @media (max-width: 600px) {
+    body { font-size: 13.5px; }
+    header { padding: 10px 12px; gap: 8px 12px; }
+    .search { order: 3; flex-basis: 100%; max-width: none; }
+    .status { margin-left: auto; }
+    main { padding: 10px; gap: 10px; }
+    .stats { gap: 8px; }
+    .card { padding: 12px; border-radius: 10px; }
+    .stat .value { font-size: 18px; }
+    .stat .sub { font-size: 12px; }
+    h2 { font-size: 14px; flex-wrap: wrap; }
+    th { padding: 6px 4px; font-size: 10px; }
+    td { padding: 8px 4px; font-size: 13px; }
+    .hide-xs { display: none; }
+    .show-xs { display: inline; }
+    .name { max-width: 100px; white-space: nowrap; }
+    td:last-child, th:last-child { padding-left: 2px; padding-right: 0; }
+    .pill { padding: 1px 5px; font-size: 11.5px; }
+    .x { padding: 0 2px; }
+    form.add input { min-width: 0; flex: 1 1 28%; }
+    form.add input[name=symbol] { flex-basis: 100%; }
+    form.add .btn { flex: 1 1 100%; }
+    .detail .big { font-size: 24px; }
+    .detail .grid { grid-template-columns: repeat(2, 1fr); }
+    .actions { flex-wrap: wrap; }
+    .tape-item { padding: 0 14px; font-size: 12px; }
   }
 </style>
 </head>
@@ -132,9 +163,9 @@
   <div style="display:grid; gap:16px; min-width:0">
     <section class="card">
       <h2>My holdings <small id="h-count"></small></h2>
-      <div style="overflow-x:auto">
+      <div class="scroll-x">
       <table>
-        <thead><tr><th>Stock</th><th>Qty</th><th class="hide-sm">Avg</th><th>LTP</th><th>Day</th><th>P&amp;L</th><th class="hide-sm">Day high</th><th>From ATH</th><th class="hide-sm">Value</th><th></th></tr></thead>
+        <thead><tr><th>Stock</th><th class="hide-xs">Qty</th><th class="hide-sm">Avg</th><th>LTP</th><th>Day</th><th>P&amp;L</th><th class="hide-sm">Day high</th><th class="hide-xs">From ATH</th><th class="hide-sm">Value</th><th></th></tr></thead>
         <tbody id="holdings"></tbody>
       </table>
       </div>
@@ -147,11 +178,13 @@
     </section>
 
     <section class="card">
-      <h2>Watchlist <small>click a row for details</small></h2>
+      <h2>Watchlist <small>tap a row for details</small></h2>
+      <div class="scroll-x">
       <table>
         <thead><tr><th>Stock</th><th>LTP</th><th>Change</th><th class="hide-sm">High</th><th class="hide-sm">Low</th><th></th></tr></thead>
         <tbody id="watch"></tbody>
       </table>
+      </div>
     </section>
   </div>
 
@@ -168,6 +201,7 @@
 
 <script>
 const $ = (id) => document.getElementById(id);
+const phone = () => window.matchMedia("(max-width: 600px)").matches;
 const fmt = (x, d = 2) => (x == null || isNaN(x)) ? "—" : Number(x).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d });
 const inr = (x) => (x < 0 ? "-₹" : "₹") + fmt(Math.abs(x));
 const sgn = (x) => (x >= 0 ? "+" : "-") + fmt(Math.abs(x));
@@ -227,13 +261,13 @@ function render(s) {
   $("h-count").textContent = p.rows.length ? p.rows.length + " stocks" : "";
   $("holdings").innerHTML = p.rows.length ? p.rows.map((r) => `
     <tr class="row ${flash(r.symbol, r.ltp)}" data-sym="${esc(r.symbol)}">
-      <td><div class="sym">${esc(q[r.symbol]?.label || r.symbol)}</div><div class="name">${esc(r.name)}</div></td>
-      <td class="num">${fmt(r.qty, 0)}</td><td class="num hide-sm">${fmt(r.avg)}</td>
+      <td><div class="sym">${esc(q[r.symbol]?.label || r.symbol)}</div><div class="name"><span class="show-xs">${fmt(r.qty, 0)} sh · </span>${esc(r.name)}</div></td>
+      <td class="num hide-xs">${fmt(r.qty, 0)}</td><td class="num hide-sm">${fmt(r.avg)}</td>
       <td class="num"><b>${fmt(r.ltp)}</b></td>
       <td class="num"><span class="pill ${cls(r.day_pct)}">${sgn(r.day_pct)}%</span></td>
-      <td class="num ${cls(r.pnl)}">${sgn(r.pnl)}<div style="font-size:11.5px">${sgn(r.pnl_pct)}%</div></td>
+      <td class="num ${cls(r.pnl)}">${phone() ? (r.pnl >= 0 ? "+" : "-") + fmt(Math.abs(r.pnl), 0) : sgn(r.pnl)}<div style="font-size:11.5px">${sgn(r.pnl_pct)}%</div></td>
       <td class="num hide-sm">${fmt(r.high)}<div style="font-size:11.5px" class="muted">${r.high_time ? tm(r.high_time) : ""}</div></td>
-      <td class="num">${r.from_ath_pct == null ? "—" : r.from_ath_pct > -0.05 ? '<span class="pill up">ATH</span>' : `<span class="${r.from_ath_pct > -5 ? "up" : "muted"}">${fmt(r.from_ath_pct, 1)}%</span>`}</td>
+      <td class="num hide-xs">${r.from_ath_pct == null ? "—" : r.from_ath_pct > -0.05 ? '<span class="pill up">ATH</span>' : `<span class="${r.from_ath_pct > -5 ? "up" : "muted"}">${fmt(r.from_ath_pct, 1)}%</span>`}</td>
       <td class="num hide-sm">${fmt(r.current)}</td>
       <td><button class="x" data-del-holding="${esc(r.symbol)}" title="Remove">×</button></td>
     </tr>`).join("") : `<tr><td colspan="10" class="empty">No holdings yet. Add the stocks you've bought below.</td></tr>`;
@@ -244,7 +278,7 @@ function render(s) {
     <tr class="row ${flash(sym, w.price)}" data-sym="${esc(sym)}">
       <td><div class="sym">${esc(w.label)}</div><div class="name">${esc(w.name)}</div></td>
       <td class="num"><b>${fmt(w.price)}</b></td>
-      <td class="num ${cls(w.change)}">${sgn(w.change)} <span class="pill ${cls(w.change)}">${sgn(w.change_pct)}%</span></td>
+      <td class="num ${cls(w.change)}"><span class="hide-xs">${sgn(w.change)} </span><span class="pill ${cls(w.change)}">${sgn(w.change_pct)}%</span></td>
       <td class="num hide-sm">${fmt(w.high)}</td><td class="num hide-sm">${fmt(w.low)}</td>
       <td><button class="x" data-del-watch="${esc(sym)}" title="Remove">×</button></td>
     </tr>`; }).join("") : `<tr><td colspan="6" class="empty">Search a stock and press Watch to add it here.</td></tr>`;
