@@ -216,5 +216,40 @@ class YahooSource(PriceSource):
         closes = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or [])
         return [(t, c) for t, c in zip(ts, closes) if c is not None]
 
+    async def history(self, symbol):
+        res = await self._chart(symbol, "1d", "1y")
+        if not res:
+            return []
+        ts = res.get("timestamp") or []
+        closes = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or [])
+        return [(t, c) for t, c in zip(ts, closes) if c is not None]
+
+    async def fundamentals(self, symbol):
+        crumb = await self._get_crumb()
+        params = {"modules": "financialData,summaryDetail,defaultKeyStatistics"}
+        if crumb:
+            params["crumb"] = crumb
+        try:
+            r = await self.client.get(f"{self.host}/v10/finance/quoteSummary/{symbol}", params=params)
+            res = ((r.json().get("quoteSummary") or {}).get("result") or [{}])[0]
+        except Exception as e:  # noqa: BLE001
+            log.debug("fundamentals %s: %s", symbol, e)
+            return {}
+
+        def raw(mod, key):
+            v = (res.get(mod) or {}).get(key)
+            return v.get("raw") if isinstance(v, dict) else v
+        return {"rec_key": raw("financialData", "recommendationKey"),
+                "rec_mean": raw("financialData", "recommendationMean"),
+                "target": raw("financialData", "targetMeanPrice"),
+                "target_high": raw("financialData", "targetHighPrice"),
+                "target_low": raw("financialData", "targetLowPrice"),
+                "analysts": raw("financialData", "numberOfAnalystOpinions"),
+                "pe": raw("summaryDetail", "trailingPE"),
+                "high52": raw("summaryDetail", "fiftyTwoWeekHigh"),
+                "low52": raw("summaryDetail", "fiftyTwoWeekLow"),
+                "revenue_growth": raw("financialData", "revenueGrowth"),
+                "earnings_growth": raw("financialData", "earningsGrowth")}
+
     async def close(self):
         await self.client.aclose()

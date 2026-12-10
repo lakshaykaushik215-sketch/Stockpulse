@@ -42,6 +42,23 @@ class MockSource(PriceSource):
     async def search(self, query):
         return [{"symbol": s, "name": s, "exchange": "NSE"} for s in BASE if query.upper() in s]
 
+    async def history(self, symbol):
+        q = self.state.get(symbol)
+        p = (q.price if q else 1000) * random.uniform(0.7, 1.1)
+        now, pts = time.time(), []
+        for i in range(250):
+            p *= 1 + random.gauss(0.0004, 0.015)
+            pts.append((now - (250 - i) * 86400, p))
+        return pts
+
+    async def fundamentals(self, symbol):
+        q = self.state.get(symbol)
+        price = q.price if q else 1000
+        return {"rec_key": random.choice(["buy", "hold", "strong_buy", "underperform"]),
+                "rec_mean": round(random.uniform(1.5, 3.6), 1), "target": price * random.uniform(0.9, 1.3),
+                "analysts": random.randint(5, 40), "pe": random.uniform(10, 60),
+                "high52": price * 1.2, "low52": price * 0.75, "revenue_growth": 0.1, "earnings_growth": 0.05}
+
     async def intraday(self, symbol):
         q = self.state.get(symbol)
         p = q.prev_close if q else 1000

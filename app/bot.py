@@ -5,16 +5,24 @@ import json
 import logging
 import re
 import time
+from datetime import datetime, timedelta, timezone
 
 import httpx
 
 from . import config
 from .config import display_symbol, normalize_symbol
 from .engine import PriceEngine
+from .analysis import analyse
+from .importer import parse_file, parse_text
 from .news import ago, news_for
 from .store import Store, portfolio_summary
 
 log = logging.getLogger(__name__)
+IST = timezone(timedelta(hours=5, minutes=30))
+UPDATE_MODES = {"off": [], "open-close": ["09:20", "15:35"],
+                "hourly": ["09:20", "10:15", "11:15", "12:15", "13:15", "14:15", "15:35"],
+                "30m": ["09:20", "09:45", "10:15", "10:45", "11:15", "11:45", "12:15", "12:45",
+                        "13:15", "13:45", "14:15", "14:45", "15:35"]}
 
 HELP = """<b>StockPulse</b> — live Indian market tracker
 
@@ -29,6 +37,7 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 <b>Portfolio</b>
 /buy INFY 10 1540 — add 10 shares bought at ₹1540
 /sell INFY 5 — remove 5 shares (no number = all)
+/import — add many stocks at once (paste a list or send your broker's holdings file)
 /portfolio — holdings, P&amp;L and today's change
 /live portfolio — portfolio that keeps updating
 
@@ -36,6 +45,15 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /watch TCS · /unwatch TCS · /watchlist
 /alert TCS above 3600 · /alert TCS below 3300
 /alerts · /delalert ID
+
+<b>Buy / hold / sell</b>
+/advice TCS — should I buy, hold or sell? (analysts + price trend + news)
+/advice — quick view on every stock you hold
+You also get a morning brief at 8:50 AM on trading days, and a message if the view on a stock you hold changes.
+
+<b>Automatic updates</b>
+/updates — portfolio updates: <code>hourly</code> (default), <code>30m</code>, <code>open-close</code> or <code>off</code>
+/movealert 1.5 — message me when a stock I hold moves 1.5% more (default 2%)
 
 <b>News</b>
 /news — latest news for stocks you hold
@@ -126,11 +144,13 @@ class Bot:
                 ("p", "Live quote: /p RELIANCE"), ("live", "Auto-updating quote or portfolio"),
                 ("portfolio", "Holdings and P&L"), ("market", "Indices and movers"),
                 ("news", "News for your stocks"), ("buy", "Add holding: /buy INFY 10 1540"),
-                ("sell", "Remove holding"), ("watch", "Add to watchlist"),
+                ("sell", "Remove holding"), ("import", "Add many stocks at once"),
+                ("advice", "Buy, hold or sell?"), ("updates", "Automatic portfolio updates"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
                 ("watchlist", "Show watchlist"), ("alert", "Price alert"),
                 ("alerts", "List alerts"), ("search", "Find a symbol"), ("web", "Open the live dashboard"),
                 ("status", "Check the price feed"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
+        asyncio.create_task(self.scheduler())
         offset = 0
         while True:
             upd = await self.call("getUpdates", offset=offset, timeout=30,
@@ -141,14 +161,18 @@ class Bot:
             for u in upd:
                 offset = u["update_id"] + 1
                 msg = u.get("message") or {}
-                text = (msg.get("text") or "").strip()
+                text = (msg.get("text") or msg.get("caption") or "").strip()
                 chat_id = (msg.get("chat") or {}).get("id")
-                if not text or chat_id is None:
+                doc = msg.get("document")
+                if (not text and not doc) or chat_id is None:
                     continue
                 if not self.allowed(chat_id):
                     await self.send(chat_id, "Sorry, this is a private bot.")
                     continue
-                asyncio.create_task(self.handle(chat_id, text))
+                if doc:
+                    asyncio.create_task(self.handle_document(chat_id, doc, text))
+                else:
+                    asyncio.create_task(self.handle(chat_id, text))
 
     # ---------- commands ----------
     async def handle(self, chat_id: int, text: str):
@@ -156,8 +180,10 @@ class Bot:
         cmd = parts[0].lower().split("@")[0]
         args = parts[1:]
         try:
-            if not cmd.startswith("/"):          # bare text like "reliance" -> quote
-                cmd, args = "/p", parts
+            if not cmd.startswith("/"):
+                if len([ln for ln in text.splitlines() if ln.strip()]) > 1:   # a pasted list -> import
+                    return await self.c_import(chat_id, [], text=text)
+                cmd, args = "/p", parts          # bare text like "reliance" -> quote
             handler = {
                 "/start": self.c_help, "/help": self.c_help,
                 "/p": self.c_price, "/price": self.c_price, "/q": self.c_price,
@@ -167,8 +193,14 @@ class Bot:
                 "/watch": self.c_watch, "/unwatch": self.c_unwatch, "/watchlist": self.c_watchlist,
                 "/alert": self.c_alert, "/alerts": self.c_alerts, "/delalert": self.c_delalert,
                 "/news": self.c_news, "/market": self.c_market, "/search": self.c_search,
+                "/import": self.c_import, "/bulk": self.c_import, "/clearportfolio": self.c_clear,
+                "/advice": self.c_advice, "/signal": self.c_advice, "/analyse": self.c_advice,
+                "/analyze": self.c_advice, "/brief": self.c_brief,
+                "/updates": self.c_updates, "/movealert": self.c_movealert,
                 "/status": self.c_status, "/web": self.c_web, "/dashboard": self.c_web,
             }.get(cmd)
+            if handler is self.c_import:
+                return await self.c_import(chat_id, args, text=text.split(None, 1)[1] if len(parts) > 1 else "")
             if handler is None:
                 await self.send(chat_id, "I don't know that command. Send /help to see them all.")
             else:
@@ -176,6 +208,281 @@ class Bot:
         except Exception as e:  # noqa: BLE001
             log.exception("command failed")
             await self.send(chat_id, f"Something went wrong: {html.escape(str(e))}")
+
+    # ---------- bulk import ----------
+    IMPORT_HELP = ("<b>Add many stocks at once</b>\n\n"
+                   "Send one stock per line: <i>name or symbol, quantity, buy price</i>. For example:\n"
+                   "<code>/import\nRELIANCE 10 1250\nINFY 5 1500\nTata Motors 20 760\nHDFCBANK 12</code>\n\n"
+                   "Buy price is optional (today's price is used if you leave it out). "
+                   "You can also just paste the list without /import.\n\n"
+                   "<b>Or send your broker's holdings file</b> (CSV or Excel) right here in the chat: "
+                   "Zerodha Console, Groww, Upstox, Angel One and most others work.\n\n"
+                   "Stocks you import are set to exactly the quantity and price in your list. "
+                   "Add the word <code>replace</code> (e.g. <code>/import replace</code>, or as the file's caption) "
+                   "to also remove stocks that aren't in the list.")
+
+    async def _resolve_row(self, row: dict) -> str | None:
+        q = row["query"].strip()
+        if row.get("isin"):
+            hits = await self.engine.source.search(row["isin"])
+            hits = [h for h in hits if h["symbol"].endswith((".NS", ".BO"))]
+            if hits:
+                return hits[0]["symbol"]
+        if re.fullmatch(r"[A-Za-z0-9&\-\.\^]+", q):
+            sym = normalize_symbol(q)
+            if await self.engine.get(sym):
+                return sym
+        clean = re.sub(r"(?i)\b(ltd|limited|eq|be|nse|bse)\b\.?", "", q).strip(" .-")
+        for query in (clean, q):
+            hits = await self.engine.source.search(query)
+            hits = [h for h in hits if h["symbol"].endswith((".NS", ".BO"))]
+            if hits:
+                return hits[0]["symbol"]
+        return None
+
+    async def _do_import(self, chat_id, rows, bad, replace_all):
+        if not rows:
+            return await self.send(chat_id, ("I couldn't read any stocks from that.\n\n" if bad else "") + self.IMPORT_HELP)
+        note = await self.send(chat_id, f"⏳ Importing {len(rows)} stocks…")
+        sem = asyncio.Semaphore(4)
+
+        async def one(r):
+            async with sem:
+                try:
+                    return await self._resolve_row(r)
+                except Exception:  # noqa: BLE001
+                    return None
+        syms = await asyncio.gather(*(one(r) for r in rows))
+        items, missing = {}, list(bad)
+        for r, sym in zip(rows, syms):
+            if not sym:
+                missing.append(r["line"])
+                continue
+            avg = r["avg"]
+            if not avg:
+                q = await self.engine.get(sym)
+                avg = q.price if q else 0
+            if sym in items:                     # same stock twice: combine
+                oq, oa = items[sym]
+                avg = (oq * oa + r["qty"] * avg) / (oq + r["qty"])
+                r = r | {"qty": oq + r["qty"]}
+            items[sym] = (r["qty"], avg)
+        if items:
+            self.store.set_holdings(items, replace_all=replace_all)
+        lines = [f"✅ Imported {len(items)} stock{'s' if len(items) != 1 else ''}"
+                 + (" (replaced your old list)" if replace_all and items else "")]
+        lines += [f"• {display_symbol(sym)}: {q:g} @ {inr(a)}" for sym, (q, a) in list(items.items())[:40]]
+        if len(items) > 40:
+            lines.append(f"…and {len(items) - 40} more")
+        if missing:
+            lines.append("\n⚠️ Couldn't match these, add them with /buy SYMBOL QTY PRICE:")
+            lines += [f"• {html.escape(str(m))}" for m in missing[:20]]
+        lines.append("\nSee everything with /portfolio")
+        if note:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+        await self.send(chat_id, "\n".join(lines))
+
+    async def c_import(self, chat_id, args, text: str = ""):
+        replace_all = bool(re.match(r"(?i)\s*replace\b", text or ""))
+        body = re.sub(r"(?i)^\s*replace\b", "", text or "")
+        rows, bad = parse_text(body)
+        if not rows and not bad:
+            return await self.send(chat_id, self.IMPORT_HELP)
+        await self._do_import(chat_id, rows, bad, replace_all)
+
+    async def handle_document(self, chat_id, doc, caption):
+        name = doc.get("file_name") or "file"
+        if not name.lower().endswith((".csv", ".xlsx", ".xlsm", ".txt")):
+            return await self.send(chat_id, "Please send the holdings file as CSV or Excel (.xlsx). "
+                                            "Older .xls files: open and save as .xlsx or CSV first.")
+        if doc.get("file_size", 0) > 5_000_000:
+            return await self.send(chat_id, "That file is too big. Send just the holdings export.")
+        f = await self.call("getFile", file_id=doc["file_id"])
+        if not f:
+            return await self.send(chat_id, "Couldn't download that file from Telegram, please try again.")
+        try:
+            r = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
+            rows, bad = parse_file(r.content, name)
+        except Exception as e:  # noqa: BLE001
+            log.exception("import file failed")
+            return await self.send(chat_id, f"Couldn't read that file ({html.escape(str(e))}). Try saving it as CSV.")
+        await self._do_import(chat_id, rows, bad, replace_all="replace" in (caption or "").lower())
+
+    async def c_clear(self, chat_id, args):
+        if not args or args[0].lower() != "yes":
+            return await self.send(chat_id, "This removes every stock from your portfolio. "
+                                            "To confirm, send <code>/clearportfolio yes</code>")
+        self.store.set_holdings({}, replace_all=True)
+        await self.send(chat_id, "🗑 Portfolio cleared.")
+
+    # ---------- buy / hold / sell ----------
+    VERDICT_ICON = {"BUY": "🟢 BUY", "HOLD": "🟡 HOLD", "SELL": "🔴 SELL"}
+    DISCLAIMER = ("<i>Based on analyst ratings, price trend and news tone. Not financial advice: "
+                  "check with your own research or adviser before trading.</i>")
+
+    def advice_text(self, a: dict, q) -> str:
+        lines = [f"<b>{display_symbol(a['symbol'])}</b> · {html.escape(q.name)}",
+                 f"{inr(q.price)}  {signed(q.change, q.change_pct)}",
+                 "",
+                 f"<b>View: {self.VERDICT_ICON[a['verdict']]}</b> (confidence {a['confidence']}, score {a['score']:+g})"]
+        if a["personal"]:
+            lines.append("👤 " + html.escape(a["personal"], quote=False))
+        lines.append("\n<b>Why</b>")
+        lines += ["• " + html.escape(r, quote=False) for r in a["reasons"]] or ["• Not enough data yet"]
+        if a["headlines"]:
+            lines.append("\n<b>Headlines</b>")
+            for h in a["headlines"]:
+                icon = "➕" if h["tone"] > 0 else "➖" if h["tone"] < 0 else "▫️"
+                lines.append(f"{icon} <a href=\"{html.escape(h['link'])}\">{html.escape(h['title'])}</a> "
+                             f"<i>{html.escape(h['source'])} · {ago(h['ts'])}</i>")
+        lines.append("\n" + self.DISCLAIMER)
+        return "\n".join(lines)
+
+    async def c_advice(self, chat_id, args):
+        if args:
+            sym, q = await self._resolve(chat_id, args)
+            if not q:
+                return
+            note = await self.send(chat_id, f"🔎 Checking analysts, trend and news for {display_symbol(sym)}…")
+            a = await analyse(self.engine.source, q, self.store.holdings.get(sym))
+            if note:
+                await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+            return await self.send(chat_id, self.advice_text(a, q))
+        if not self.store.holdings:
+            return await self.send(chat_id, "Send <code>/advice TCS</code> for any stock, or add your holdings "
+                                            "(/import) to get a view on all of them.")
+        await self.send(chat_id, f"🔎 Checking {len(self.store.holdings)} stocks, this takes a moment…")
+        await self.send(chat_id, await self.portfolio_advice("📋 Buy / hold / sell on your holdings"))
+
+    async def portfolio_advice(self, title: str) -> str:
+        sem = asyncio.Semaphore(3)
+
+        async def one(sym):
+            async with sem:
+                q = await self.engine.get(sym)
+                if not q:
+                    return None
+                try:
+                    return await analyse(self.engine.source, q, self.store.holdings.get(sym))
+                except Exception:  # noqa: BLE001
+                    log.exception("analyse %s", sym)
+                    return None
+        results = [a for a in await asyncio.gather(*(one(s) for s in list(self.store.holdings))) if a]
+        order = {"SELL": 0, "BUY": 1, "HOLD": 2}
+        results.sort(key=lambda a: (order[a["verdict"]], -abs(a["score"])))
+        lines = [f"<b>{title}</b>"]
+        def word(v):
+            return "👍" if v > 0 else "👎" if v < 0 else "➖"
+        for a in results:
+            p = a["parts"]
+            lines.append(f"{self.VERDICT_ICON[a['verdict']]} <b>{display_symbol(a['symbol'])}</b> · "
+                         f"analysts {word(p['analysts'])} trend {word(p['trend'])} news {word(p['news'])}")
+        changes = []
+        last = self.store.data.setdefault("last_verdicts", {})
+        for a in results:
+            if last.get(a["symbol"]) and last[a["symbol"]] != a["verdict"]:
+                changes.append(f"{display_symbol(a['symbol'])}: {last[a['symbol']]} → {a['verdict']}")
+            last[a["symbol"]] = a["verdict"]
+        self.store.save()
+        if changes:
+            lines.append("\n<b>Changed since last check:</b> " + ", ".join(changes))
+        lines.append("\nFull reasons for one stock: <code>/advice SYMBOL</code>\n" + self.DISCLAIMER)
+        return "\n".join(lines)
+
+    async def c_brief(self, chat_id, args):
+        await self.send(chat_id, await self.morning_brief())
+
+    async def morning_brief(self) -> str:
+        parts = [await self.portfolio_advice("☀️ Morning brief: your holdings today")]
+        heads = []
+        for sym in list(self.store.holdings)[:15]:
+            name = self.engine.quotes[sym].name if sym in self.engine.quotes else sym
+            items = [i for i in await news_for(sym, name, 3) if time.time() - i["ts"] < 86400]
+            if items:
+                heads.append(f"• <b>{display_symbol(sym)}</b>: <a href=\"{html.escape(items[0]['link'])}\">"
+                             f"{html.escape(items[0]['title'])}</a>")
+        if heads:
+            parts.append("<b>📰 Overnight news</b>\n" + "\n".join(heads))
+        return "\n\n".join(parts)
+
+    # ---------- update settings ----------
+    async def c_updates(self, chat_id, args):
+        st = self.store.settings
+        if args and args[0].lower() in UPDATE_MODES:
+            st["updates"] = args[0].lower()
+            self.store.save()
+        mode = st.get("updates", "hourly")
+        times = ", ".join(UPDATE_MODES[mode]) or "none"
+        await self.send(chat_id, f"🕒 Portfolio updates: <b>{mode}</b>\nTimes (IST, trading days): {times}\n\n"
+                                 "Change with <code>/updates hourly</code>, <code>/updates 30m</code>, "
+                                 "<code>/updates open-close</code> or <code>/updates off</code>.\n"
+                                 f"Big up/down move alerts: every {st.get('move_pct') or config.ALERT_MOVE_PCT:g}% "
+                                 "(change with <code>/movealert 1.5</code>)")
+
+    async def c_movealert(self, chat_id, args):
+        try:
+            pct = float(args[0].rstrip("%"))
+            if not 0.2 <= pct <= 20:
+                raise ValueError
+        except (IndexError, ValueError):
+            return await self.send(chat_id, "Usage: <code>/movealert 1.5</code> (any number from 0.2 to 20). "
+                                            "I'll message you each time a stock you hold moves that much more.")
+        self.store.settings["move_pct"] = pct
+        self.store.save()
+        await self.send(chat_id, f"✅ I'll alert you every time a holding moves another {pct:g}% up or down today.")
+
+    # ---------- scheduled portfolio updates ----------
+    def summary_text(self, title: str) -> str:
+        lines = [f"<b>{title}</b>"]
+        n = self.engine.quotes.get("^NSEI")
+        if n:
+            lines.append(f"{arrow(n.change)} NIFTY 50 {n.price:,.2f}  {signed(n.change, n.change_pct)}")
+        rows = portfolio_summary(self.store, self.engine.quotes)["rows"]
+        movers = sorted([r for r in rows if r["ltp"]], key=lambda r: r["day_pct"], reverse=True)
+        if len(movers) >= 4:
+            lines.append("\n<b>Best today:</b> " + ", ".join(f"{display_symbol(r['symbol'])} {r['day_pct']:+.2f}%" for r in movers[:3]))
+            lines.append("<b>Worst today:</b> " + ", ".join(f"{display_symbol(r['symbol'])} {r['day_pct']:+.2f}%" for r in movers[::-1][:3]))
+        return "\n".join(lines) + "\n\n" + self.portfolio_text()
+
+    def market_traded_today(self) -> bool:
+        n = self.engine.quotes.get("^NSEI")
+        if not n or not n.market_time:
+            return False
+        return datetime.fromtimestamp(n.market_time, IST).date() == datetime.now(IST).date()
+
+    async def scheduler(self):
+        sent: set[str] = set()
+        while True:
+            await asyncio.sleep(30)
+            try:
+                now = datetime.now(IST)
+                mode = self.store.settings.get("updates", "hourly")
+                if now.weekday() >= 5 or not self.store.holdings or mode not in UPDATE_MODES:
+                    continue
+                bkey = now.strftime("%Y-%m-%d brief")
+                bt = now.replace(hour=8, minute=50, second=0, microsecond=0)
+                if bkey not in sent and bt <= now < bt + timedelta(minutes=10) and mode != "off":
+                    sent.add(bkey)
+                    text = await self.morning_brief()
+                    for chat in self.owners():
+                        await self.send(chat, text)
+                for slot in UPDATE_MODES[mode]:
+                    h, m = map(int, slot.split(":"))
+                    t = now.replace(hour=h, minute=m, second=0, microsecond=0)
+                    key = now.strftime("%Y-%m-%d ") + slot
+                    if key in sent or not (t <= now < t + timedelta(minutes=5)):
+                        continue
+                    sent.add(key)
+                    for sym in list(self.store.holdings) + ["^NSEI"]:
+                        await self.engine.get(sym)
+                    if not self.market_traded_today():
+                        continue          # holiday: market didn't open
+                    title = ("🔔 Market open" if slot == "09:20" else
+                             "🏁 Market close summary" if slot == "15:35" else f"🕒 {slot} update")
+                    for chat in self.owners():
+                        await self.send(chat, self.summary_text(title))
+            except Exception:  # noqa: BLE001
+                log.exception("scheduler error")
 
     async def c_web(self, chat_id, args):
         key = config.dashboard_key()
@@ -439,12 +746,12 @@ class Bot:
             if not q or not q.prev_close:
                 continue
             last = marks.get(sym, 0.0)
-            if abs(q.change_pct - last) >= config.ALERT_MOVE_PCT:
+            if abs(q.change_pct - last) >= (self.store.settings.get("move_pct") or config.ALERT_MOVE_PCT):
                 marks[sym] = round(q.change_pct, 2)
                 self.store.save()
                 word = "up" if q.change_pct > last else "down"
                 for chat in self.owners():
-                    await self.send(chat, f"📈 Big move: <b>{display_symbol(sym)}</b> is {word}, now "
+                    await self.send(chat, f"{'📈' if word == 'up' else '📉'} Big move: <b>{display_symbol(sym)}</b> is {word}, now "
                                           f"{signed(q.change, q.change_pct)} today\n\n" + self.quote_text(q))
 
     async def push_news(self):
@@ -487,6 +794,11 @@ class Bot:
             chat = await self.call("getChat", chat_id=owner) or {}
             pm = chat.get("pinned_message") or {}
             text = pm.get("text") or ""
+            if (pm.get("document") or {}).get("file_name") == "stockpulse-backup.json":
+                f = await self.call("getFile", file_id=pm["document"]["file_id"])
+                if f:
+                    r = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
+                    text = "📌 StockPulse backup\n" + r.text
             if not text.startswith("📌 StockPulse backup") or "{" not in text:
                 continue
             try:
@@ -501,6 +813,8 @@ class Bot:
                 self.store.data["holdings"] = data.get("h", {})
                 self.store.data["watchlist"] = data.get("w", self.store.watchlist)
                 self.store.data["alerts"] = data.get("a", [])
+                if data.get("s"):
+                    self.store.data["settings"] = data["s"]
                 self.store.save()
                 log.info("Restored %d holdings from the Telegram backup", len(self.store.holdings))
             return
@@ -510,24 +824,32 @@ class Bot:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return
+        self._backup_dirty = True
         if self._backup_task and not self._backup_task.done():
             return
-        self._backup_task = loop.create_task(self._write_backup())
+        self._backup_task = loop.create_task(self._backup_loop())
+
+    async def _backup_loop(self):
+        while getattr(self, "_backup_dirty", False):
+            self._backup_dirty = False
+            await asyncio.sleep(3)      # group quick changes into one edit
+            try:
+                await self._write_backup()
+            except Exception:  # noqa: BLE001
+                log.exception("backup failed")
 
     async def _write_backup(self):
-        await asyncio.sleep(3)          # group quick changes into one edit
         owners = self.owners()
         if not owners:
             return
         d = self.store.data
-        body = json.dumps({"o": owners, "h": d["holdings"], "w": d["watchlist"], "a": d["alerts"]},
-                          separators=(",", ":"))
+        body = json.dumps({"o": owners, "h": d["holdings"], "w": d["watchlist"], "a": d["alerts"],
+                           "s": d.get("settings", {})}, separators=(",", ":"))
         text = self.BACKUP_HEAD + "\n\n" + body
         if text == self._backup_text:
             return
-        if len(text) > 4096:
-            log.warning("Portfolio too large for the Telegram backup message; backup skipped")
-            return
+        if len(text) > 4000:
+            return await self._write_backup_file(owners[0], body, text)
         mid = d.get("backup_msg_id")
         if mid:
             r = await self.client.post(f"{self.api}/editMessageText",
@@ -542,3 +864,23 @@ class Bot:
             self._backup_text = text
             await self.call("pinChatMessage", chat_id=owners[0], message_id=msg["message_id"],
                             disable_notification=True)
+
+    async def _write_backup_file(self, chat_id, body, text):
+        """Big portfolios don't fit in one message, so the backup becomes a pinned JSON file."""
+        files = {"document": ("stockpulse-backup.json", body.encode(), "application/json")}
+        data = {"chat_id": str(chat_id), "disable_notification": "true",
+                "caption": "📌 StockPulse backup: keep this file pinned. It saves your portfolio."}
+        try:
+            r = await self.client.post(f"{self.api}/sendDocument", data=data, files=files)
+            msg = r.json().get("result")
+        except Exception as e:  # noqa: BLE001
+            log.warning("backup file failed: %s", e)
+            return
+        if not msg:
+            return
+        old = self.store.data.get("backup_msg_id")
+        self.store.data["backup_msg_id"] = msg["message_id"]
+        self._backup_text = text
+        await self.call("pinChatMessage", chat_id=chat_id, message_id=msg["message_id"], disable_notification=True)
+        if old:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=old)

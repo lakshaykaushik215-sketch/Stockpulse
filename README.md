@@ -19,6 +19,10 @@ A personal, Tickertape-style tracker for Indian stocks (NSE/BSE): a **live websi
 | `/p RELIANCE` (or just type `reliance`) | Live quote, with your P&L if you hold it |
 | `/live RELIANCE` · `/live portfolio` | A message that keeps updating for 5 minutes (`/stop` to end) |
 | `/portfolio` | Holdings, today's change and total P&L |
+| `/import` + a list, or send a CSV/Excel file | Add many stocks at once (pasted list or broker holdings export) |
+| `/advice TCS` · `/advice` | Buy / hold / sell view for one stock or all your holdings |
+| `/updates hourly` · `30m` · `open-close` · `off` | How often you get portfolio updates |
+| `/movealert 1.5` | Alert size for up/down moves on your holdings |
 | `/buy INFY 10 1540` · `/sell INFY 5` | Add or remove shares (price is optional on buy) |
 | `/watch TCS` · `/unwatch TCS` · `/watchlist` | Watchlist |
 | `/alert TCS above 3600` · `/alerts` · `/delalert ID` | Price alerts |
@@ -27,10 +31,34 @@ A personal, Tickertape-style tracker for Indian stocks (NSE/BSE): a **live websi
 | `/search tata motors` | Find a symbol |
 | `/status` | Check the price feed is working |
 
+### Bulk import
+
+Paste one stock per line (name or symbol, quantity, buy price; price optional):
+
+```
+RELIANCE 10 1250
+INFY, 5, 1,500.50
+Tata Motors 20 760
+HDFCBANK 12
+```
+
+Or send your broker's holdings file (CSV or Excel from Zerodha Console, Groww, Upstox, Angel One, ...) to the bot. Add the word `replace` (as `/import replace` or the file's caption) to also remove stocks that aren't in the list.
+
+### Buy / hold / sell view
+
+`/advice SYMBOL` combines three signals into one view (BUY, HOLD or SELL, with a confidence level and every reason listed):
+- **Analysts**: Yahoo's consensus rating and average target price
+- **Price trend**: 50/200-day averages, RSI, 3-month return, 52-week range
+- **News mood**: tone of recent headlines
+
+For stocks you own it also adds a personal note based on your buy price. This is a summary of public data, **not financial advice**.
+
 It also messages you on its own when:
 - a price alert is hit,
 - a holding moves sharply (every 2% by default, set with `ALERT_MOVE_PCT`),
-- fresh news appears for a stock you hold (checked every 15 minutes).
+- fresh news appears for a stock you hold (checked every 15 minutes),
+- at 8:50 AM on trading days: a morning brief with the buy/hold/sell view on every holding and overnight news,
+- through the trading day: portfolio updates (market open, hourly, and a close summary at 3:35 PM; change with `/updates`).
 
 The bot and website share the same portfolio (`data/state.json`), so a stock you add in one shows up in the other.
 

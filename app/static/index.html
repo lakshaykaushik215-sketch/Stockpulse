@@ -91,6 +91,12 @@
   .tabs { display: flex; gap: 4px; }
   .tabs button { border: 1px solid var(--line); background: var(--bg); color: var(--muted); border-radius: 6px; padding: 3px 9px; font-size: 12px; cursor: pointer; }
   .tabs button.on { color: var(--text); border-color: var(--accent); }
+  .advice { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 12px; font-size: 13.5px; }
+  .advice ul { margin: 6px 0 0; padding-left: 18px; } .advice li { margin: 3px 0; }
+  .verdict { display: inline-block; font-weight: 750; padding: 3px 10px; border-radius: 6px; margin-right: 8px; }
+  .verdict.BUY { background: var(--up-bg); color: var(--up); } .verdict.SELL { background: var(--down-bg); color: var(--down); }
+  .verdict.HOLD { background: rgba(214,160,20,.16); color: #b8860b; }
+  .fine { font-size: 11.5px; color: var(--muted); margin-top: 8px; }
   .banner { grid-column: 1 / -1; background: var(--up-bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; font-size: 13px; display: none; }
 
   @media (max-width: 900px) {
@@ -303,7 +309,27 @@ function renderDetail() {
     <div class="actions">
       <button class="btn ghost" data-toggle-watch="${esc(selected)}">${inWatch ? "✓ Watching" : "+ Watch"}</button>
       <button class="btn" data-prefill="${esc(selected)}">+ Add to holdings</button>
-    </div>`;
+    </div>
+    <div class="advice" id="advice">${adviceHtml(selected)}</div>`;
+}
+
+const adviceCache = {};
+function adviceHtml(sym) {
+  const a = adviceCache[sym];
+  if (!a) return `<button class="btn ghost" data-advice="${esc(sym)}">Should I buy, hold or sell?</button>`;
+  if (a === "loading") return `<span class="muted">Checking analysts, trend and news…</span>`;
+  if (a.error) return `<span class="muted">Couldn't get a view right now.</span>`;
+  return `<div><span class="verdict ${esc(a.verdict)}">${esc(a.verdict)}</span><span class="muted">confidence ${esc(a.confidence)} · score ${a.score > 0 ? "+" : ""}${esc(a.score)}</span></div>
+    ${a.personal ? `<div style="margin-top:8px">${esc(a.personal)}</div>` : ""}
+    <ul>${a.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+    ${a.headlines.length ? `<ul>${a.headlines.map((h) => `<li>${h.tone > 0 ? "➕" : h.tone < 0 ? "➖" : "▫️"} <a href="${esc(h.link)}" target="_blank" rel="noopener">${esc(h.title)}</a></li>`).join("")}</ul>` : ""}
+    <div class="fine">Based on analyst ratings, price trend and news tone. Not financial advice.</div>`;
+}
+async function loadAdvice(sym) {
+  adviceCache[sym] = "loading"; renderDetail();
+  try { adviceCache[sym] = await api("/api/advice/" + encodeURIComponent(sym)); }
+  catch { adviceCache[sym] = { error: true }; }
+  renderDetail();
 }
 
 function chartSvg(d) {
@@ -353,6 +379,8 @@ document.addEventListener("click", (e) => { if (!e.target.closest(".search")) $(
 
 // ---------------- actions ----------------
 document.addEventListener("click", async (e) => {
+  const adv = e.target.closest("[data-advice]");
+  if (adv) return loadAdvice(adv.dataset.advice);
   const t = e.target.closest("[data-pick],[data-del-holding],[data-del-watch],[data-toggle-watch],[data-prefill],[data-sym]");
   if (!t) return;
   if (t.dataset.pick) { $("results").style.display = "none"; $("q").value = ""; return select(t.dataset.pick); }
@@ -403,6 +431,10 @@ function startDemo() {
     if (u.pathname.startsWith("/api/quote/")) { const s = norm(seg); if (!Q[s]) mk(s); tick(); return Q[s]; }
     if (u.pathname.startsWith("/api/chart/")) { const s = norm(seg); if (!series[s]) { let p = Q[s].prev_close; series[s] = Array.from({ length: 70 }, (_, i) => [0, p *= 1 + (Math.random() - 0.5) * 0.004]); } return series[s]; }
     if (u.pathname === "/api/search") { const v = u.searchParams.get("q").toLowerCase(); return Object.keys(B).filter((s) => !s.startsWith("^") && (s.toLowerCase().includes(v) || B[s][0].toLowerCase().includes(v))).map((s) => ({ symbol: s, name: B[s][0], exchange: "NSE" })); }
+    if (u.pathname.startsWith("/api/advice/")) { const s = norm(seg); const v = ["BUY", "HOLD", "HOLD", "SELL"][Math.floor(Math.random() * 4)];
+      return { symbol: s, verdict: v, confidence: "medium", score: v === "BUY" ? 3.5 : v === "SELL" ? -2.5 : 1, personal: holdings[s] ? "You're " + ((Q[s].price / holdings[s].avg - 1) * 100).toFixed(1) + "% on this (demo)." : null,
+        reasons: ["Analysts (24): Buy on average (2.1 on a 1 to 5 scale)", "Average target ₹" + Math.round(Q[s].price * 1.12).toLocaleString("en-IN") + ", +12.0% from here", "Price is above its 50-day average", "RSI 58: neutral", "News last few days: 3 positive, 1 negative, 4 neutral"],
+        headlines: [{ title: (Q[s]?.name || s) + " brokerage raises target price", link: "#", tone: 1 }] }; }
     if (u.pathname === "/api/news") { const sel = u.searchParams.get("symbol"); const syms = sel ? [norm(sel)] : Object.keys(holdings);
       return syms.flatMap((s, i) => headlines.slice(0, sel ? 6 : 2).map((h, j) => ({ symbol: s, label: label(s), title: (Q[s]?.name || s) + " " + headlines[(i + j) % headlines.length], link: "#", source: "Demo news", ts: Date.now() / 1000 - (i * 2 + j) * 2400 }))).sort((a, b) => b.ts - a.ts); }
     if (u.pathname === "/api/holdings" && m === "POST") { const b = JSON.parse(opts.body); const s = norm(b.symbol); if (!Q[s]) mk(s); const h = holdings[s] || { qty: 0, avg: 0 }; const price = b.price || Q[s].price; h.avg = (h.qty * h.avg + b.qty * price) / (h.qty + b.qty); h.qty += b.qty; holdings[s] = h; tick(); return { ok: true }; }

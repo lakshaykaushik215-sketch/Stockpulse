@@ -13,6 +13,7 @@ DEFAULT = {
     "alerts": [],            # {"id", "symbol", "op": "above"/"below", "price", "chat_id"}
     "move_marks": {},        # symbol -> last % change we alerted on
     "seen_news": [],
+    "settings": {"updates": "hourly", "move_pct": None},
 }
 
 
@@ -44,6 +45,19 @@ class Store:
         h["qty"] = new_qty
         self.holdings[sym] = h
         self.save()
+
+    def set_holdings(self, items: dict[str, tuple[float, float]], replace_all: bool = False):
+        """Bulk import: set exact qty/avg for each symbol (no averaging)."""
+        if replace_all:
+            self.holdings.clear()
+        for sym, (qty, avg) in items.items():
+            self.holdings[sym] = {"qty": qty, "avg": round(avg, 4)}
+        self.save()
+
+    @property
+    def settings(self) -> dict:
+        self.data.setdefault("settings", {"updates": "hourly", "move_pct": None})
+        return self.data["settings"]
 
     def sell(self, sym: str, qty: float | None = None) -> bool:
         if sym not in self.holdings:
