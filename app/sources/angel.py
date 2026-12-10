@@ -42,7 +42,19 @@ def totp(secret: str, now: float | None = None, step: int = 30, digits: int = 6)
     return str(code).zfill(digits)
 
 
+def _normalise_env():
+    """Accept keys typed with stray spaces or lowercase in the host's settings form."""
+    for k in list(os.environ):
+        nk = k.strip().upper()
+        if nk.startswith("ANGEL_") and nk != k and not os.environ.get(nk):
+            os.environ[nk] = os.environ[k]
+    for k in ("ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET"):
+        if k in os.environ:
+            os.environ[k] = os.environ[k].strip()
+
+
 def configured() -> bool:
+    _normalise_env()
     return all(os.getenv(k) for k in ("ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET"))
 
 

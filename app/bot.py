@@ -597,7 +597,28 @@ class Bot:
         last = ist(h["last_ok"]) if h.get("last_ok") else "never"
         await self.send(chat_id, f"<b>Status</b>\nPrice source: {h['source']} ({h.get('mode') or '-'})\n"
                                  f"Last good price update: {last}\nTracking {len(self.engine.quotes)} symbols"
-                                 + (f"\n⚠️ {html.escape(h['error'])}" if h.get("error") else "\n✅ All good"))
+                                 + (f"\n⚠️ {html.escape(h['error'])}" if h.get("error") else "\n✅ All good")
+                                 + self.angel_settings_text())
+
+    def angel_settings_text(self) -> str:
+        import os
+        from .sources.angel import _normalise_env
+        _normalise_env()
+        keys = ["ANGEL_API_KEY", "ANGEL_CLIENT_CODE", "ANGEL_PIN", "ANGEL_TOTP_SECRET"]
+        seen = [k for k in keys if os.getenv(k, "").strip()]
+        if not seen:
+            near = sorted(k for k in os.environ if "ANGEL" in k.upper() and k not in keys)
+            return ("\n\nAngel One: no settings found"
+                    + (f" (found similar names: {html.escape(', '.join(near))}; check spelling)" if near else ""))
+        lines = ["\n\n<b>Angel One settings</b>"] + [f"{'✅' if k in seen else '❌ missing'} {k}" for k in keys]
+        tot = os.getenv("ANGEL_TOTP_SECRET", "").replace(" ", "")
+        if tot:
+            import base64
+            try:
+                base64.b32decode(tot.upper() + "=" * (-len(tot) % 8))
+            except Exception:  # noqa: BLE001
+                lines.append("⚠️ ANGEL_TOTP_SECRET doesn't look like a TOTP key (should be letters A-Z and digits 2-7)")
+        return "\n".join(lines)
 
     async def c_help(self, chat_id, args):
         await self.send(chat_id, HELP)
