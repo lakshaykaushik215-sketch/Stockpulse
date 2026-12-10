@@ -19,6 +19,20 @@ from .store import Store, portfolio_summary
 
 log = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
+HIGH_MODES = {
+    "smart": "52-week and all-time highs instantly; new day highs at most once every 30 min per stock (after 9:45 AM)",
+    "every": "every new day high instantly (at most once a minute per stock), plus 52-week and all-time highs",
+    "records": "only new 52-week and all-time highs",
+    "summary": "no instant high alerts; day highs and their times are listed in your scheduled updates",
+    "off": "no high alerts",
+}
+
+
+def ist(ts: float | None = None, fmt: str = "%I:%M:%S %p") -> str:
+    """Format a time in Indian time, whatever timezone the server runs in."""
+    return datetime.fromtimestamp(ts or time.time(), IST).strftime(fmt).lstrip("0")
+
+
 UPDATE_MODES = {"off": [], "open-close": ["09:20", "15:35"],
                 "hourly": ["09:20", "10:15", "11:15", "12:15", "13:15", "14:15", "15:35"],
                 "30m": ["09:20", "09:45", "10:15", "10:45", "11:15", "11:45", "12:15", "12:45",
@@ -54,6 +68,8 @@ You also get a morning brief at 8:50 AM on trading days, and a message if the vi
 <b>Automatic updates</b>
 /updates — portfolio updates: <code>hourly</code> (default), <code>30m</code>, <code>open-close</code> or <code>off</code>
 /movealert 1.5 — message me when a stock I hold moves 1.5% more (default 2%)
+/highs — today's high for each holding, the exact time it was hit, and distance from all-time high
+/highalert — when to alert on new highs: <code>smart</code> (default), <code>every</code>, <code>records</code>, <code>summary</code> or <code>off</code>
 
 <b>News</b>
 /news — latest news for stocks you hold
@@ -145,7 +161,8 @@ class Bot:
                 ("portfolio", "Holdings and P&L"), ("market", "Indices and movers"),
                 ("news", "News for your stocks"), ("buy", "Add holding: /buy INFY 10 1540"),
                 ("sell", "Remove holding"), ("import", "Add many stocks at once"),
-                ("advice", "Buy, hold or sell?"), ("updates", "Automatic portfolio updates"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
+                ("advice", "Buy, hold or sell?"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
+                ("highalert", "When to alert on new highs"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
                 ("watchlist", "Show watchlist"), ("alert", "Price alert"),
                 ("alerts", "List alerts"), ("search", "Find a symbol"), ("web", "Open the live dashboard"),
                 ("status", "Check the price feed"), ("help", "All commands")]])
@@ -196,7 +213,7 @@ class Bot:
                 "/import": self.c_import, "/bulk": self.c_import, "/clearportfolio": self.c_clear,
                 "/advice": self.c_advice, "/signal": self.c_advice, "/analyse": self.c_advice,
                 "/analyze": self.c_advice, "/brief": self.c_brief,
-                "/updates": self.c_updates, "/movealert": self.c_movealert,
+                "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
                 "/status": self.c_status, "/web": self.c_web, "/dashboard": self.c_web,
             }.get(cmd)
             if handler is self.c_import:
@@ -405,6 +422,73 @@ class Bot:
             parts.append("<b>📰 Overnight news</b>\n" + "\n".join(heads))
         return "\n\n".join(parts)
 
+    # ---------- highs ----------
+    async def c_highalert(self, chat_id, args):
+        st = self.store.settings
+        if args and args[0].lower() in HIGH_MODES:
+            st["high_alerts"] = args[0].lower()
+            self.store.save()
+        mode = st.get("high_alerts", "smart")
+        opts = "\n".join(f"<code>/highalert {k}</code>: {v}" for k, v in HIGH_MODES.items())
+        await self.send(chat_id, f"⬆️ High alerts: <b>{mode}</b> ({HIGH_MODES[mode]})\n\nOptions:\n{opts}")
+
+    async def c_highs(self, chat_id, args):
+        syms = [normalize_symbol(a) for a in args] or list(self.store.holdings) or \
+            [s for s in self.store.watchlist if not s.startswith("^")]
+        if not syms:
+            return await self.send(chat_id, "Add stocks first (/import or /buy), or ask for one: <code>/highs TCS</code>")
+        lines = ["<b>⬆️ Highs</b>"]
+        for sym in syms[:40]:
+            q = await self.engine.get(sym)
+            if not q:
+                continue
+            row = f"<b>{display_symbol(sym)}</b> {inr(q.price)} · day high {q.high:,.2f}"
+            row += f" at {ist(q.high_time)}" if q.high_time else ""
+            if q.ath:
+                gap = (q.price / q.ath - 1) * 100
+                row += f"\n    ATH {q.ath:,.2f} ({ist(q.ath_date, '%b %Y')}) · " + ("at the high" if gap > -0.05 else f"{abs(gap):.1f}% below")
+            lines.append(row)
+        lines.append("\n<i>Times are when the price feed first showed the new high.</i>")
+        await self.send(chat_id, "\n".join(lines))
+
+    async def check_highs(self):
+        events, self.engine.events[:] = list(self.engine.events), []
+        mode = self.store.settings.get("high_alerts", "smart")
+        if mode in ("off", "summary") or not events:
+            return
+        watch = set(self.store.holdings) | {s for s in self.store.watchlist if not s.startswith("^")}
+        now = time.time()
+        sent = self.__dict__.setdefault("_high_sent", {})
+        today = ist(fmt="%Y-%m-%d")
+        after_open = datetime.now(IST).strftime("%H:%M") >= "09:45"
+        out = []
+        for ev in events:
+            sym = ev["symbol"]
+            if sym not in watch:
+                continue
+            q = self.engine.quotes.get(sym)
+            day_pct = f" ({q.change_pct:+.2f}% today)" if q else ""
+            if ev["kind"] in ("ath", "52w"):
+                key = (today, sym, ev["kind"])
+                if key in sent:
+                    continue
+                sent[key] = now
+                label = "🚀 New ALL-TIME HIGH" if ev["kind"] == "ath" else "🔝 New 52-week high"
+                out.append(f"{label}: <b>{display_symbol(sym)}</b> {inr(ev['price'])} at {ist(ev['time'])}{day_pct}"
+                           f"\n    previous {'all-time' if ev['kind'] == 'ath' else '52-week'} high {inr(ev['prev'])}")
+            elif mode in ("smart", "every"):
+                gap = 1800 if mode == "smart" else 60
+                if mode == "smart" and not after_open:
+                    continue
+                key = (today, sym, "day")
+                if now - sent.get(key, 0) < gap:
+                    continue
+                sent[key] = now
+                out.append(f"⬆️ New day high: <b>{display_symbol(sym)}</b> {inr(ev['price'])} at {ist(ev['time'])}{day_pct}")
+        if out:
+            for chat in self.owners():
+                await self.send(chat, "\n".join(out))
+
     # ---------- update settings ----------
     async def c_updates(self, chat_id, args):
         st = self.store.settings
@@ -442,6 +526,13 @@ class Bot:
         if len(movers) >= 4:
             lines.append("\n<b>Best today:</b> " + ", ".join(f"{display_symbol(r['symbol'])} {r['day_pct']:+.2f}%" for r in movers[:3]))
             lines.append("<b>Worst today:</b> " + ", ".join(f"{display_symbol(r['symbol'])} {r['day_pct']:+.2f}%" for r in movers[::-1][:3]))
+        highs = []
+        for sym in self.store.holdings:
+            q = self.engine.quotes.get(sym)
+            if q and q.high_time:
+                highs.append(f"{display_symbol(sym)} {q.high:,.2f} at {ist(q.high_time, '%I:%M %p').lstrip('0')}")
+        if highs:
+            lines.append("\n<b>⬆️ Day highs:</b> " + " · ".join(highs))
         return "\n".join(lines) + "\n\n" + self.portfolio_text()
 
     def market_traded_today(self) -> bool:
@@ -494,7 +585,7 @@ class Bot:
 
     async def c_status(self, chat_id, args):
         h = self.engine.source.health()
-        last = time.strftime("%H:%M:%S", time.localtime(h["last_ok"])) if h.get("last_ok") else "never"
+        last = ist(h["last_ok"]) if h.get("last_ok") else "never"
         await self.send(chat_id, f"<b>Status</b>\nPrice source: {h['source']} ({h.get('mode') or '-'})\n"
                                  f"Last good price update: {last}\nTracking {len(self.engine.quotes)} symbols"
                                  + (f"\n⚠️ {html.escape(h['error'])}" if h.get("error") else "\n✅ All good"))
@@ -510,13 +601,21 @@ class Bot:
             f"Open {q.open:,.2f} · High {q.high:,.2f} · Low {q.low:,.2f}",
             f"Prev close {q.prev_close:,.2f} · Vol {q.volume:,}",
         ]
+        if q.high_time:
+            lines.append(f"⬆️ Day high {inr(q.high)} at {ist(q.high_time)}")
+        if q.ath:
+            gap = (q.price / q.ath - 1) * 100
+            lines.append(f"🏔 All-time high {inr(q.ath)} ({ist(q.ath_date, '%b %Y')}) · "
+                         + ("at the high now" if gap > -0.05 else f"now {abs(gap):.1f}% below"))
+        if q.high52 and abs(q.high52 - q.ath) > 0.01:
+            lines.append(f"52-week high {inr(q.high52)} · now {abs(q.price / q.high52 - 1) * 100:.1f}% below")
         if holding:
             pnl = (q.price - holding["avg"]) * holding["qty"]
             pct = (q.price / holding["avg"] - 1) * 100 if holding["avg"] else 0
             lines.append(f"You hold {holding['qty']:g} @ {inr(holding['avg'])} → "
                          f"{arrow(pnl)} {signed(pnl, pct)}")
         if q.market_time:
-            lines.append(f"<i>Last trade {time.strftime('%H:%M:%S', time.localtime(q.market_time))}</i>")
+            lines.append(f"<i>Last trade {ist(q.market_time)}</i>")
         return "\n".join(lines)
 
     async def _resolve(self, chat_id, args):
@@ -555,12 +654,14 @@ class Bot:
         lines = ["<b>Your portfolio</b>"]
         for r in s["rows"]:
             lines.append(f"{arrow(r['day_pct'])} <b>{display_symbol(r['symbol'])}</b> {inr(r['ltp'])} "
-                         f"({r['day_pct']:+.2f}%)\n    {r['qty']:g} @ {inr(r['avg'])} · P&amp;L {signed(r['pnl'], r['pnl_pct'])}")
+                         f"({r['day_pct']:+.2f}%)\n    {r['qty']:g} @ {inr(r['avg'])} · P&amp;L {signed(r['pnl'], r['pnl_pct'])}"
+                         + (("\n    🏔 at all-time high" if r["from_ath_pct"] > -0.05 else f"\n    {abs(r['from_ath_pct']):.1f}% below all-time high")
+                            if r.get("from_ath_pct") is not None else ""))
         lines += ["",
                   f"Invested {inr(s['invested'])} · Current {inr(s['current'])}",
                   f"Today {arrow(s['day_change'])} {signed(s['day_change'], s['day_pct'])}",
                   f"Total {arrow(s['pnl'])} {signed(s['pnl'], s['pnl_pct'])}",
-                  f"<i>Updated {time.strftime('%H:%M:%S')}</i>"]
+                  f"<i>Updated {ist()}</i>"]
         return "\n".join(lines)
 
     async def c_portfolio(self, chat_id, args):
@@ -718,6 +819,7 @@ class Bot:
             await sub.get()
             await self.check_price_alerts()
             await self.check_moves()
+            await self.check_highs()
             if config.NEWS_PUSH_MINUTES > 0 and time.time() - last_news > config.NEWS_PUSH_MINUTES * 60:
                 last_news = time.time()
                 asyncio.create_task(self.push_news())
@@ -737,7 +839,7 @@ class Bot:
 
     async def check_moves(self):
         marks = self.store.data["move_marks"]
-        today = time.strftime("%Y-%m-%d")
+        today = ist(fmt="%Y-%m-%d")
         if marks.get("_day") != today:
             marks.clear()
             marks["_day"] = today

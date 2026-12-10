@@ -17,6 +17,10 @@ class Quote:
     updated: float = field(default_factory=time.time)
     tick: str = "flat"                # up / down / flat vs the previous refresh
     market_state: str = ""
+    high_time: float = 0.0            # when today's high was hit (unix time)
+    ath: float = 0.0                  # all-time high
+    ath_date: float = 0.0
+    high52: float = 0.0               # 52-week high
 
     @property
     def change(self) -> float:
@@ -30,4 +34,5 @@ class Quote:
         d = asdict(self)
         d["change"] = round(self.change, 2)
         d["change_pct"] = round(self.change_pct, 2)
+        d["from_ath_pct"] = round((self.price / self.ath - 1) * 100, 2) if self.ath else None
         return d

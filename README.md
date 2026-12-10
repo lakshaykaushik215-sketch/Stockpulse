@@ -23,6 +23,8 @@ A personal, Tickertape-style tracker for Indian stocks (NSE/BSE): a **live websi
 | `/advice TCS` · `/advice` | Buy / hold / sell view for one stock or all your holdings |
 | `/updates hourly` · `30m` · `open-close` · `off` | How often you get portfolio updates |
 | `/movealert 1.5` | Alert size for up/down moves on your holdings |
+| `/highs` | Today's high for each holding with the exact time, plus distance from all-time high |
+| `/highalert smart` · `every` · `records` · `summary` · `off` | When to message you about new highs |
 | `/buy INFY 10 1540` · `/sell INFY 5` | Add or remove shares (price is optional on buy) |
 | `/watch TCS` · `/unwatch TCS` · `/watchlist` | Watchlist |
 | `/alert TCS above 3600` · `/alerts` · `/delalert ID` | Price alerts |
@@ -57,6 +59,7 @@ It also messages you on its own when:
 - a price alert is hit,
 - a holding moves sharply (every 2% by default, set with `ALERT_MOVE_PCT`),
 - fresh news appears for a stock you hold (checked every 15 minutes),
+- a stock you hold makes a new day high, 52-week high or all-time high, with the exact time (see `/highalert`),
 - at 8:50 AM on trading days: a morning brief with the buy/hold/sell view on every holding and overnight news,
 - through the trading day: portfolio updates (market open, hourly, and a close summary at 3:35 PM; change with `/updates`).
 

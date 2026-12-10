@@ -224,6 +224,28 @@ class YahooSource(PriceSource):
         closes = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or [])
         return [(t, c) for t, c in zip(ts, closes) if c is not None]
 
+    async def records(self, symbol):
+        out = {}
+        res = await self._chart(symbol, "1mo", "max")
+        if res:
+            ts = res.get("timestamp") or []
+            highs = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("high") or [])
+            pts = [(h, t) for t, h in zip(ts, highs) if h is not None]
+            if pts:
+                out["ath"], out["ath_date"] = max(pts)
+        res = await self._chart(symbol, "1d", "1y")
+        if res:
+            highs = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("high") or [])
+            highs = [h for h in highs if h is not None]
+            if highs:
+                out["high52"] = max(highs)
+            meta_hi = (res.get("meta") or {}).get("fiftyTwoWeekHigh")
+            if meta_hi:
+                out["high52"] = max(out.get("high52", 0), float(meta_hi))
+        if out.get("high52") and out.get("ath", 0) < out["high52"]:
+            out["ath"], out["ath_date"] = out["high52"], time.time()
+        return out
+
     async def fundamentals(self, symbol):
         crumb = await self._get_crumb()
         params = {"modules": "financialData,summaryDetail,defaultKeyStatistics"}

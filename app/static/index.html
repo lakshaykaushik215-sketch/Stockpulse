@@ -134,7 +134,7 @@
       <h2>My holdings <small id="h-count"></small></h2>
       <div style="overflow-x:auto">
       <table>
-        <thead><tr><th>Stock</th><th>Qty</th><th class="hide-sm">Avg</th><th>LTP</th><th>Day</th><th>P&amp;L</th><th class="hide-sm">Value</th><th></th></tr></thead>
+        <thead><tr><th>Stock</th><th>Qty</th><th class="hide-sm">Avg</th><th>LTP</th><th>Day</th><th>P&amp;L</th><th class="hide-sm">Day high</th><th>From ATH</th><th class="hide-sm">Value</th><th></th></tr></thead>
         <tbody id="holdings"></tbody>
       </table>
       </div>
@@ -173,6 +173,7 @@ const inr = (x) => (x < 0 ? "-₹" : "₹") + fmt(Math.abs(x));
 const sgn = (x) => (x >= 0 ? "+" : "-") + fmt(Math.abs(x));
 const cls = (x) => x > 0 ? "up" : x < 0 ? "down" : "";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const tm = (ts) => new Date(ts * 1000).toLocaleTimeString("en-IN", { hour: "numeric", minute: "2-digit", second: "2-digit", timeZone: "Asia/Kolkata" });
 const ago = (ts) => { if (!ts) return ""; const m = Math.floor((Date.now() / 1000 - ts) / 60); return m < 60 ? m + "m ago" : m < 1440 ? Math.floor(m / 60) + "h ago" : Math.floor(m / 1440) + "d ago"; };
 
 let state = null, selected = null, chartPts = [], newsMode = "mine", demo = null;
@@ -231,9 +232,11 @@ function render(s) {
       <td class="num"><b>${fmt(r.ltp)}</b></td>
       <td class="num"><span class="pill ${cls(r.day_pct)}">${sgn(r.day_pct)}%</span></td>
       <td class="num ${cls(r.pnl)}">${sgn(r.pnl)}<div style="font-size:11.5px">${sgn(r.pnl_pct)}%</div></td>
+      <td class="num hide-sm">${fmt(r.high)}<div style="font-size:11.5px" class="muted">${r.high_time ? tm(r.high_time) : ""}</div></td>
+      <td class="num">${r.from_ath_pct == null ? "—" : r.from_ath_pct > -0.05 ? '<span class="pill up">ATH</span>' : `<span class="${r.from_ath_pct > -5 ? "up" : "muted"}">${fmt(r.from_ath_pct, 1)}%</span>`}</td>
       <td class="num hide-sm">${fmt(r.current)}</td>
       <td><button class="x" data-del-holding="${esc(r.symbol)}" title="Remove">×</button></td>
-    </tr>`).join("") : `<tr><td colspan="8" class="empty">No holdings yet. Add the stocks you've bought below.</td></tr>`;
+    </tr>`).join("") : `<tr><td colspan="10" class="empty">No holdings yet. Add the stocks you've bought below.</td></tr>`;
 
   // watchlist
   const wl = s.watchlist.filter((sym) => q[sym]);
@@ -303,6 +306,9 @@ function renderDetail() {
     <div class="grid num">
       <div><span>Open</span>${fmt(d.open)}</div><div><span>High</span>${fmt(d.high)}</div>
       <div><span>Low</span>${fmt(d.low)}</div><div><span>Prev close</span>${fmt(d.prev_close)}</div>
+      ${d.high_time ? `<div><span>Day high at</span>${tm(d.high_time)}</div>` : ""}
+      ${d.ath ? `<div><span>All-time high</span>${fmt(d.ath)}</div><div><span>From ATH</span><b class="${d.from_ath_pct > -0.05 ? "up" : ""}">${d.from_ath_pct > -0.05 ? "At ATH" : fmt(d.from_ath_pct, 1) + "%"}</b></div>` : ""}
+      ${d.high52 ? `<div><span>52-wk high</span>${fmt(d.high52)}</div>` : ""}
       <div><span>Volume</span>${Number(d.volume || 0).toLocaleString("en-IN")}</div>
       ${holding ? `<div><span>You hold</span>${fmt(holding.qty, 0)} @ ${fmt(holding.avg)}</div><div><span>Your P&amp;L</span><b class="${cls(holding.pnl)}">${sgn(holding.pnl)}</b></div>` : ""}
     </div>
@@ -413,14 +419,16 @@ function startDemo() {
   const watchlist = ["^NSEI", "^BSESN", "^NSEBANK", "TCS.NS", "SBIN.NS"];
   const label = (s) => B[s] && s.startsWith("^") ? B[s][0] : s.replace(/\.(NS|BO)$/, "");
   const mk = (s) => { const [name, p] = B[s] || [s.replace(/\.NS$/, ""), 500 + Math.random() * 2000]; const prev = p * (0.975 + Math.random() * 0.05);
-    Q[s] = { symbol: s, label: label(s), name, price: p, prev_close: prev, open: prev, high: Math.max(p, prev), low: Math.min(p, prev), volume: Math.floor(1e6 + Math.random() * 9e6), market_time: Date.now() / 1000 }; };
+    const ath = Math.max(p, prev) * (1 + Math.random() * 0.25);
+    Q[s] = { symbol: s, label: label(s), name, price: p, prev_close: prev, open: prev, high: Math.max(p, prev), low: Math.min(p, prev), volume: Math.floor(1e6 + Math.random() * 9e6), market_time: Date.now() / 1000,
+      high_time: Date.now() / 1000 - Math.random() * 7200, ath, high52: ath * (0.9 + Math.random() * 0.1) }; };
   Object.keys(B).forEach(mk);
   const series = {};
   const tick = () => {
-    for (const s in Q) { const q = Q[s]; q.price = +(q.price * (1 + (Math.random() - 0.5) * 0.0024)).toFixed(2); q.high = Math.max(q.high, q.price); q.low = Math.min(q.low, q.price);
+    for (const s in Q) { const q = Q[s]; q.price = +(q.price * (1 + (Math.random() - 0.5) * 0.0024)).toFixed(2); if (q.price > q.high) { q.high = q.price; q.high_time = Date.now() / 1000; } if (q.price > q.ath) q.ath = q.price; q.low = Math.min(q.low, q.price); q.from_ath_pct = +((q.price / q.ath - 1) * 100).toFixed(2);
       q.volume += Math.floor(Math.random() * 4000); q.change = +(q.price - q.prev_close).toFixed(2); q.change_pct = +(q.change / q.prev_close * 100).toFixed(2); q.market_time = Date.now() / 1000; }
     let inv = 0, cur = 0, day = 0; const rows = Object.entries(holdings).map(([s, h]) => { const q = Q[s]; const i = h.qty * h.avg, c = h.qty * q.price, d = h.qty * q.change; inv += i; cur += c; day += d;
-      return { symbol: s, name: q.name, qty: h.qty, avg: h.avg, ltp: q.price, invested: i, current: c, pnl: c - i, pnl_pct: (c - i) / i * 100, day_change: d, day_pct: q.change_pct }; }).sort((a, b) => b.current - a.current);
+      return { symbol: s, name: q.name, qty: h.qty, avg: h.avg, ltp: q.price, high: q.high, high_time: q.high_time, ath: q.ath, from_ath_pct: q.from_ath_pct, invested: i, current: c, pnl: c - i, pnl_pct: (c - i) / i * 100, day_change: d, day_pct: q.change_pct }; }).sort((a, b) => b.current - a.current);
     render({ ts: Date.now() / 1000, source: "demo", interval: 1, quotes: JSON.parse(JSON.stringify(Q)), watchlist: [...watchlist], indices: ["^NSEI", "^BSESN", "^NSEBANK"],
       portfolio: { rows, invested: inv, current: cur, pnl: cur - inv, pnl_pct: inv ? (cur - inv) / inv * 100 : 0, day_change: day, day_pct: (cur - day) ? day / (cur - day) * 100 : 0 } });
   };

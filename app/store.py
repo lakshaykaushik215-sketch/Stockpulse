@@ -119,7 +119,10 @@ def portfolio_summary(store: Store, quotes: dict) -> dict:
                      "ltp": ltp, "invested": round(inv, 2), "current": round(cur, 2),
                      "pnl": round(cur - inv, 2), "pnl_pct": round((cur - inv) / inv * 100, 2) if inv else 0,
                      "day_change": round(dchg, 2), "day_pct": round(q.change_pct, 2) if q else 0,
-                     "tick": q.tick if q else "flat"})
+                     "tick": q.tick if q else "flat",
+                     "high": q.high if q else 0, "high_time": q.high_time if q else 0,
+                     "ath": q.ath if q else 0,
+                     "from_ath_pct": round((q.price / q.ath - 1) * 100, 2) if q and q.ath else None})
     rows.sort(key=lambda r: -r["current"])
     prev_val = current - day
     return {"rows": rows, "invested": round(invested, 2), "current": round(current, 2),

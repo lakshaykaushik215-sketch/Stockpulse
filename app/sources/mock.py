@@ -51,6 +51,12 @@ class MockSource(PriceSource):
             pts.append((now - (250 - i) * 86400, p))
         return pts
 
+    async def records(self, symbol):
+        q = self.state.get(symbol)
+        p = q.price if q else 1000
+        h52 = max(p, q.high if q else p) * random.uniform(1.0, 1.04)
+        return {"high52": h52, "ath": h52 * random.uniform(1.0, 1.3), "ath_date": time.time() - random.randint(30, 900) * 86400}
+
     async def fundamentals(self, symbol):
         q = self.state.get(symbol)
         price = q.price if q else 1000
