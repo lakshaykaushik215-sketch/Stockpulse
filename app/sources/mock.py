@@ -51,6 +51,16 @@ class MockSource(PriceSource):
             pts.append((now - (250 - i) * 86400, p))
         return pts
 
+    async def daily(self, symbol, years: int = 5):
+        q = self.state.get(symbol)
+        p = (q.price if q else 1000) * random.uniform(0.5, 0.9)
+        now, pts = time.time(), []
+        n = 250 * years
+        for i in range(n):
+            p *= 1 + random.gauss(0.0004, 0.015)
+            pts.append((now - (n - i) * 86400, p, random.randint(100000, 900000)))
+        return pts
+
     async def records(self, symbol):
         q = self.state.get(symbol)
         p = q.price if q else 1000

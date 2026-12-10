@@ -323,13 +323,23 @@ const adviceCache = {};
 function adviceHtml(sym) {
   const a = adviceCache[sym];
   if (!a) return `<button class="btn ghost" data-advice="${esc(sym)}">Should I buy, hold or sell?</button>`;
-  if (a === "loading") return `<span class="muted">Checking analysts, trend and news…</span>`;
+  if (a === "loading") return `<span class="muted">Checking analysts, trend, news, AI models and Claude… (the first check on a stock can take a minute)</span>`;
   if (a.error) return `<span class="muted">Couldn't get a view right now.</span>`;
+  const c = a.claude && !a.claude.error ? a.claude : null;
   return `<div><span class="verdict ${esc(a.verdict)}">${esc(a.verdict)}</span><span class="muted">confidence ${esc(a.confidence)} · score ${a.score > 0 ? "+" : ""}${esc(a.score)}</span></div>
     ${a.personal ? `<div style="margin-top:8px">${esc(a.personal)}</div>` : ""}
+    <div style="margin-top:10px"><b>How this answer was reached</b></div>
+    <ul>${(a.why || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+    ${c ? `<div style="margin-top:10px"><b>Claude's view: ${esc(c.verdict)}</b> <span class="muted">(${esc(c.confidence)} confidence)</span></div>
+      <div style="margin-top:4px">${esc(c.summary)}</div>
+      <ul>${(c.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+      ${(c.risks || []).length ? `<div class="muted">Risks: ${esc(c.risks.join("; "))}</div>` : ""}` : ""}
+    <div style="margin-top:10px"><b>AI price models</b></div>
+    <ul>${(a.ai_lines || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+    <div style="margin-top:10px"><b>The data</b></div>
     <ul>${a.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
     ${a.headlines.length ? `<ul>${a.headlines.map((h) => `<li>${h.tone > 0 ? "➕" : h.tone < 0 ? "➖" : "▫️"} <a href="${esc(h.link)}" target="_blank" rel="noopener">${esc(h.title)}</a></li>`).join("")}</ul>` : ""}
-    <div class="fine">Based on analyst ratings, price trend and news tone. Not financial advice.</div>`;
+    <div class="fine">Combines analysts, trend, news, AI price models and Claude. Not financial advice.</div>`;
 }
 async function loadAdvice(sym) {
   adviceCache[sym] = "loading"; renderDetail();

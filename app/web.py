@@ -133,7 +133,7 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         q = await engine.get(sym)
         if not q:
             raise HTTPException(404, "Symbol not found")
-        a = await analyse(engine.source, q, store.holdings.get(sym))
+        a = await analyse(engine.source, q, store.holdings.get(sym), deep=True)
         return {k: v for k, v in a.items() if k != "rsi"}
 
     @app.get("/api/news")

@@ -21,6 +21,10 @@ class PriceSource:
         """Return [(unix_ts, price)] for today's chart."""
         return []
 
+    async def daily(self, symbol: str, years: int = 5) -> list[tuple[float, float, float | None]]:
+        """Daily (time, close, volume) for several years, for the AI models."""
+        return []
+
     async def history(self, symbol: str) -> list[tuple[float, float]]:
         """Return ~1 year of daily closes [(unix_ts, close)]."""
         return []

@@ -224,6 +224,15 @@ class YahooSource(PriceSource):
         closes = (((res.get("indicators") or {}).get("quote") or [{}])[0].get("close") or [])
         return [(t, c) for t, c in zip(ts, closes) if c is not None]
 
+    async def daily(self, symbol, years: int = 5):
+        """[(time, close, volume)] for the AI models."""
+        res = await self._chart(symbol, "1d", f"{years}y")
+        if not res:
+            return []
+        q = ((res.get("indicators") or {}).get("quote") or [{}])[0]
+        ts = res.get("timestamp") or []
+        return [(t, c, v) for t, c, v in zip(ts, q.get("close") or [], q.get("volume") or [None] * len(ts)) if c]
+
     async def records(self, symbol):
         out = {}
         res = await self._chart(symbol, "1mo", "max")

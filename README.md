@@ -115,6 +115,21 @@ Zerodha's redirect URL is `https://<your-app>.onrender.com/broker/zerodha/callba
 Angel One need the server IPs `74.220.52.173` and `74.220.60.219` in the app's allowed IPs.
 People without a linked broker get the free Yahoo prices.
 
+## AI models and Claude in the buy / hold / sell view
+
+`/advice TCS` combines five inputs and shows how much each one pushed the answer:
+
+1. Analyst ratings and target price
+2. Price trend (averages, RSI, 3-month return)
+3. News mood
+4. **AI price models: RNN, LSTM and GRU** (app/ml.py, plain numpy so they run on the free
+   server). For each stock all three learn from ~5 years of daily prices, then are tested on the
+   last ~20% of days they never saw. The best one is used, and only if it beat a no-skill guess by
+   more than luck would explain. `/aimodels` shows the test scores.
+5. **Claude** (app/llm.py) reads the numbers and headlines and gives its own view with reasons and
+   risks. Switch it on by adding `ANTHROPIC_API_KEY` in Render → Environment (paid per use, cached
+   6 hours per stock). `CLAUDE_MODEL` picks another model (default `claude-opus-5-5`).
+
 ## Sells, profit and tax
 
 - `/buy INFY 10 1540 2024-03-15`: buy with a date (needed to know short vs long term)

@@ -1,9 +1,13 @@
 """Buy / hold / sell view for a stock.
 
-Combines three independent signals into one score:
+Combines independent signals into one score:
   1. Analysts: Yahoo's consensus rating and average target price
   2. Price trend: 50/200-day averages, RSI, 3-month return, distance from the 52-week high/low
   3. News mood: tone of the last few days of headlines (simple keyword scoring)
+  4. AI models: RNN / LSTM / GRU tested on the stock's own past prices; the best one votes,
+     only if it beat a no-skill guess (app/ml.py)
+  5. Claude: reads all of the above plus the headlines and gives its own view (app/llm.py),
+     when ANTHROPIC_API_KEY is set
 
 This is a data summary to help you decide, not financial advice.
 """
@@ -11,6 +15,7 @@ import asyncio
 import re
 import time
 
+from . import llm, ml
 from .news import news_for
 
 POS = ["surge", "surges", "soar", "jump", "jumps", "rally", "rallies", "gains", "rises", "climbs", "beats",
@@ -58,7 +63,13 @@ def news_mood(items: list[dict]) -> tuple[float, list[dict]]:
     return sum(s["tone"] for s in scored) / len(scored), scored
 
 
-async def analyse(source, quote, holding: dict | None = None) -> dict:
+CLAUDE_POINTS = {"BUY": 2.0, "HOLD": 0.0, "SELL": -2.0}
+CONF_WEIGHT = {"high": 1.0, "medium": 0.75, "low": 0.5}
+
+
+async def analyse(source, quote, holding: dict | None = None, deep: bool = False) -> dict:
+    """deep=True also trains the AI models for this stock if needed and asks Claude
+    (slower, used when someone asks about one stock). Otherwise cached results are used."""
     sym = quote.symbol
     hit = _cache.get(sym)
     if hit and time.time() - hit[0] < 900:
@@ -123,13 +134,32 @@ async def analyse(source, quote, holding: dict | None = None) -> dict:
         bad = sum(1 for s in scored if s["tone"] < 0)
         reasons.append(f"News last few days: {good} positive, {bad} negative, {len(scored) - good - bad} neutral")
 
-    score = parts["analysts"] + parts["trend"] + parts["news"]
-    if score >= 3:
-        verdict = "BUY"
-    elif score <= -2:
-        verdict = "SELL"
-    else:
-        verdict = "HOLD"
+    def to_verdict(sc):
+        return "BUY" if sc >= 3 else "SELL" if sc <= -2 else "HOLD"
+
+    formula_score = parts["analysts"] + parts["trend"] + parts["news"]
+    formula = {"score": round(formula_score, 1), "verdict": to_verdict(formula_score), "reasons": list(reasons)}
+
+    # 4. AI time-series models
+    ai = ml.cached(sym)
+    if deep and ai is None:
+        try:
+            ai = await ml.run_for(source, sym)
+        except Exception:  # noqa: BLE001
+            ai = None
+    parts["ai"] = ml.vote(ai)
+    ai_lines = ml.explain(ai)
+
+    # 5. Claude
+    claude = llm.cached(sym)
+    if deep and claude is None and llm.enabled():
+        claude = await llm.claude_view(sym, quote.name, quote, formula, ai, base["news"])
+    parts["claude"] = 0.0
+    if claude and not claude.get("error"):
+        parts["claude"] = CLAUDE_POINTS[claude["verdict"]] * CONF_WEIGHT.get(claude["confidence"], 0.5)
+
+    score = sum(parts.values())
+    verdict = to_verdict(score)
 
     # Personal angle for stocks you own
     personal = None
@@ -147,7 +177,40 @@ async def analyse(source, quote, holding: dict | None = None) -> dict:
             personal = f"You're {gain:+.1f}% on this. Nothing strong either way, so holding is reasonable."
 
     agree = sum(1 for v in parts.values() if (v > 0) == (score > 0) and v != 0)
-    confidence = "high" if abs(score) >= 4 and agree >= 2 else "medium" if abs(score) >= 2 else "low"
+    against = sum(1 for v in parts.values() if v != 0 and (v > 0) != (score > 0))
+    confidence = "high" if abs(score) >= 4 and agree >= 3 and against == 0 else \
+        "medium" if abs(score) >= 2 and agree >= 2 else "low"
     return {"symbol": sym, "verdict": verdict, "score": round(score, 1), "confidence": confidence,
-            "parts": parts, "reasons": reasons, "personal": personal,
+            "parts": {k: round(v, 2) for k, v in parts.items()}, "reasons": reasons, "personal": personal,
+            "formula": {"score": formula["score"], "verdict": formula["verdict"]},
+            "ai": ai, "ai_lines": ai_lines, "claude": claude, "claude_on": llm.enabled(),
+            "why": why_lines(parts, score, verdict, ai, claude),
             "headlines": sorted(scored, key=lambda s: -abs(s["tone"]))[:4], "rsi": rsi}
+
+
+def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: dict | None) -> list[str]:
+    """How each input pushed the answer, so the final call is easy to follow."""
+    def pts(v):
+        return f"{v:+.1f}" if v else "0"
+    ai_name = f"AI model ({ai['best']})" if ai and ai.get("ok") and ai.get("trusted") else "AI models"
+    names = [("analysts", "Analysts"), ("trend", "Price trend"), ("news", "News mood"), ("ai", ai_name),
+             ("claude", "Claude")]
+    out = []
+    for key, label in names:
+        v = parts.get(key, 0.0)
+        note = ""
+        if key == "ai" and not v:
+            note = (" (no clear direction)" if ai and ai.get("trusted") else
+                    " (not trusted for this stock)" if ai and ai.get("ok") else " (not ready)")
+        elif key == "ai" and ai and ai.get("prob_up") is not None:
+            note = f" ({ai['prob_up'] * 100:.0f}% chance up in {ai['horizon']} days)"
+        if key == "claude":
+            if claude and not claude.get("error"):
+                note = f" (says {claude['verdict']}, {claude['confidence']} confidence)"
+            elif claude and claude.get("error"):
+                note = f" ({claude['error']})"
+            else:
+                note = " (off)" if not llm.enabled() else " (not asked yet)"
+        out.append(f"{label}: {pts(v)}{note}")
+    out.append(f"Total {score:+.1f} → {verdict} (BUY at +3 or more, SELL at -2 or less, HOLD in between)")
+    return out
