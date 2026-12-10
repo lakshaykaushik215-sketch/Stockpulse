@@ -117,7 +117,7 @@ People without a linked broker get the free Yahoo prices.
 
 ## AI models and Claude in the buy / hold / sell view
 
-`/advice TCS` combines five inputs and shows how much each one pushed the answer:
+`/advice TCS` gives a simple answer (buy / hold / sell, what to do, likely range next week and next month, how high it can go, where to be careful) with a "Why?" button. `/why TCS` shows the full reasoning, built from these inputs:
 
 1. Analyst ratings and target price
 2. Price trend (averages, RSI, 3-month return)

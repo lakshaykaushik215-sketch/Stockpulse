@@ -180,7 +180,9 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
     against = sum(1 for v in parts.values() if v != 0 and (v > 0) != (score > 0))
     confidence = "high" if abs(score) >= 4 and agree >= 3 and against == 0 else \
         "medium" if abs(score) >= 2 and agree >= 2 else "low"
+    outlook = price_outlook(price, closes, fund, ai, verdict, agree, against)
     return {"symbol": sym, "verdict": verdict, "score": round(score, 1), "confidence": confidence,
+            "outlook": outlook,
             "parts": {k: round(v, 2) for k, v in parts.items()}, "reasons": reasons, "personal": personal,
             "formula": {"score": formula["score"], "verdict": formula["verdict"]},
             "ai": ai, "ai_lines": ai_lines, "claude": claude, "claude_on": llm.enabled(),
@@ -188,13 +190,73 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
             "headlines": sorted(scored, key=lambda s: -abs(s["tone"]))[:4], "rsi": rsi}
 
 
+def _round_price(x: float) -> float:
+    """Round to a price a person would say: ₹1,612 / ₹84.5 / ₹23,450."""
+    if x >= 10000:
+        return round(x / 10) * 10
+    if x >= 100:
+        return round(x)
+    return round(x, 1)
+
+
+def price_outlook(price, closes, fund, ai, verdict, agree, against) -> dict:
+    """Plain-language outlook: likely range next week / next month, how high it can go,
+    and the level to watch below. Ranges come from how much this stock has usually moved
+    (last ~3 months), nudged by the AI model's direction when it's trusted; about 2 out of
+    3 times the price stays inside them."""
+    import math
+    out = {}
+    if not price or len(closes) < 30:
+        return out
+    rets = [math.log(b / a) for a, b in zip(closes[-61:-1], closes[-60:]) if a and b]
+    if len(rets) < 20:
+        return out
+    m = sum(rets) / len(rets)
+    sd = math.sqrt(sum((r - m) ** 2 for r in rets) / (len(rets) - 1))
+    tilt = 0.0
+    if ai and ai.get("trusted") and ai.get("prob_up") is not None:
+        tilt = (ai["prob_up"] - 0.5) * 0.8          # -0.4..+0.4 of one standard move
+    for key, days in (("week", 5), ("month", 21)):
+        s = sd * math.sqrt(days)
+        lo, hi = price * math.exp((tilt - 1) * s), price * math.exp((tilt + 1) * s)
+        out[key] = (_round_price(lo), _round_price(hi))
+    # how far it can go: nearest meaningful level above
+    levels = []
+    hi52 = fund.get("high52") or (max(closes[-250:]) if closes else 0)
+    if hi52 and hi52 > price * 1.01:
+        levels.append((hi52, "its 52-week high"))
+    tgt = fund.get("target")
+    if tgt and tgt > price * 1.01:
+        levels.append((tgt, "analysts' average target"))
+    if levels:
+        val, label = min(levels)
+        out["up_to"] = (_round_price(val), label, round((val / price - 1) * 100))
+    else:
+        out["up_to"] = None                       # at or near its high already
+    low20 = min(closes[-20:])
+    if price * 0.85 <= low20 < price * 0.995:
+        out["watch"] = (_round_price(low20), round((low20 / price - 1) * 100))
+    elif out.get("week"):
+        w = out["week"][0]
+        out["watch"] = (w, round((w / price - 1) * 100))
+    strong = agree >= 3 and against == 0
+    out["line"] = {
+        "BUY": "Most signals point up." if not strong else "Signals point clearly up.",
+        "SELL": "Most signals point down." if not strong else "Signals point clearly down.",
+        "HOLD": "Signals are mixed: no strong reason to buy or sell right now.",
+    }[verdict]
+    out["strength"] = "strong" if strong else "moderate" if verdict != "HOLD" else "neutral"
+    return out
+
+
 def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: dict | None) -> list[str]:
     """How each input pushed the answer, so the final call is easy to follow."""
     def pts(v):
         return f"{v:+.1f}" if v else "0"
     ai_name = f"AI model ({ai['best']})" if ai and ai.get("ok") and ai.get("trusted") else "AI models"
-    names = [("analysts", "Analysts"), ("trend", "Price trend"), ("news", "News mood"), ("ai", ai_name),
-             ("claude", "Claude")]
+    names = [("analysts", "Analysts"), ("trend", "Price trend"), ("news", "News mood"), ("ai", ai_name)]
+    if llm.enabled() or (claude and not claude.get("error")):
+        names.append(("claude", "Claude"))
     out = []
     for key, label in names:
         v = parts.get(key, 0.0)

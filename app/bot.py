@@ -69,7 +69,8 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /alerts · /delalert ID
 
 <b>Buy / hold / sell</b>
-/advice TCS — should I buy, hold or sell? (analysts + price trend + news)
+/advice TCS — should I buy, hold or sell? Plus the likely high and low
+/why TCS — the full reasoning behind it (technical details)
 /advice — quick view on every stock you hold
 /aimodels TCS — how the RNN, LSTM and GRU AI models did in testing on a stock
 You also get a morning brief at 8:50 AM on trading days, and a message if the view on a stock you hold changes.
@@ -87,6 +88,11 @@ You also get a morning brief at 8:50 AM on trading days, and a message if the vi
 You also get automatic alerts when a holding moves sharply, when a price alert hits, and when fresh news appears for your holdings.
 
 Your portfolio is private: other people using this bot can't see it."""
+
+
+def rupees(x: float) -> str:
+    """Simple rupee amount: ₹1,612 (no paise) above ₹100, ₹84.5 below."""
+    return f"₹{x:,.0f}" if abs(x) >= 100 else f"₹{x:,.1f}".replace(".0", "")
 
 
 def inr(x: float) -> str:
@@ -133,7 +139,7 @@ class Bot:
             log.warning("telegram %s failed: %s", method, e)
             return None
 
-    async def send(self, chat_id: int, text: str):
+    async def send(self, chat_id: int, text: str, buttons: list | None = None):
         # Telegram caps messages at 4096 characters: split on line breaks if needed
         chunks, cur = [], ""
         for line in text.split("\n"):
@@ -143,10 +149,13 @@ class Bot:
             cur += line + "\n"
         chunks.append(cur)
         result = None
-        for c in chunks:
-            if c.strip():
-                result = await self.call("sendMessage", chat_id=chat_id, text=c, parse_mode="HTML",
-                                         disable_web_page_preview=True)
+        chunks = [c for c in chunks if c.strip()]
+        for i, c in enumerate(chunks):
+            extra = {}
+            if buttons and i == len(chunks) - 1:
+                extra["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d} for t, d in buttons]]}
+            result = await self.call("sendMessage", chat_id=chat_id, text=c, parse_mode="HTML",
+                                     disable_web_page_preview=True, **extra)
         return result
 
     def owners(self) -> list[int]:
@@ -201,7 +210,7 @@ class Bot:
                 ("portfolio", "Holdings and P&L"), ("market", "Indices and movers"),
                 ("news", "News for your stocks"), ("buy", "Add holding: /buy INFY 10 1540"),
                 ("sell", "Record a sale"), ("pnl", "Profit and tax this year"), ("trades", "Past sells"), ("import", "Add many stocks at once"),
-                ("advice", "Buy, hold or sell?"), ("aimodels", "AI model test results"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
+                ("advice", "Buy, hold or sell?"), ("why", "Reasoning behind a view"), ("aimodels", "AI model test results"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
                 ("highalert", "When to alert on new highs"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
                 ("watchlist", "Show watchlist"), ("alert", "Price alert"),
                 ("alerts", "List alerts"), ("search", "Find a symbol"), ("web", "Open the live dashboard"),
@@ -214,12 +223,20 @@ class Bot:
         offset = 0
         while True:
             upd = await self.call("getUpdates", offset=offset, timeout=30,
-                                  allowed_updates=["message"])
+                                  allowed_updates=["message", "callback_query"])
             if upd is None:
                 await asyncio.sleep(3)
                 continue
             for u in upd:
                 offset = u["update_id"] + 1
+                cq = u.get("callback_query")
+                if cq:
+                    cid = ((cq.get("message") or {}).get("chat") or {}).get("id")
+                    asyncio.create_task(self.call("answerCallbackQuery", callback_query_id=cq["id"]))
+                    data = cq.get("data") or ""
+                    if cid and self.store.is_member(cid) and data.startswith("why:"):
+                        asyncio.create_task(self._as(cid, self.handle(cid, "/why " + data[4:])))
+                    continue
                 msg = u.get("message") or {}
                 text = (msg.get("text") or msg.get("caption") or "").strip()
                 chat = msg.get("chat") or {}
@@ -273,6 +290,7 @@ class Bot:
                 "/import": self.c_import, "/bulk": self.c_import, "/clearportfolio": self.c_clear,
                 "/advice": self.c_advice, "/signal": self.c_advice, "/analyse": self.c_advice,
                 "/analyze": self.c_advice, "/brief": self.c_brief, "/aimodels": self.c_aimodels, "/ai": self.c_aimodels,
+                "/why": self.c_why, "/reason": self.c_why, "/reasoning": self.c_why,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
                 "/status": self.c_status, "/connect": self.c_connect, "/link": self.c_connect, "/broker": self.c_connect,
                 "/linkangel": self.c_connect, "/disconnect": self.c_disconnect, "/unlinkangel": self.c_disconnect,
@@ -405,8 +423,50 @@ class Bot:
 
     # ---------- buy / hold / sell ----------
     VERDICT_ICON = {"BUY": "🟢 BUY", "HOLD": "🟡 HOLD", "SELL": "🔴 SELL"}
-    DISCLAIMER = ("<i>Combines analyst ratings, price trend, news, AI price models and (if switched on) Claude. "
+    DISCLAIMER = ("<i>Combines analyst ratings, price trend, news and AI price models. "
                   "Not financial advice: check with your own research or adviser before trading.</i>")
+
+    def simple_text(self, a: dict, q) -> str:
+        """The short answer: buy / hold / sell, what to do, and the likely range."""
+        o = a.get("outlook") or {}
+        sym = display_symbol(a["symbol"])
+        h = self.store.holdings.get(a["symbol"])
+        v = a["verdict"]
+        lines = [f"<b>{self.VERDICT_ICON[v]} · {html.escape(sym)} {rupees(q.price)}</b>"]
+        if o.get("line"):
+            lines.append(o["line"])
+        if h:
+            gain = round((q.price / h["avg"] - 1) * 100) if h.get("avg") else 0
+            todo = {"BUY": "Keep holding. Fine to add more on dips.", "HOLD": "Keep holding.",
+                    "SELL": "Think about booking profit." if gain > 0 else "Think about cutting the loss."}[v]
+            lines.append(f"👤 You hold {h['qty']:g} at {rupees(h['avg'])}, "
+                         + (f"up {gain}%" if gain > 0 else f"down {abs(gain)}%" if gain < 0 else "flat")
+                         + f".\n👉 <b>{todo}</b>")
+        else:
+            todo = {"BUY": "Good time to buy.", "HOLD": "Wait. Not a clear buy right now.",
+                    "SELL": "Avoid buying now."}[v]
+            lines.append(f"👉 <b>{todo}</b>")
+        if o.get("week"):
+            lines.append("")
+            lines.append(f"📅 Next week: likely {rupees(o['week'][0])} to {rupees(o['week'][1])}")
+            lines.append(f"📅 Next month: likely {rupees(o['month'][0])} to {rupees(o['month'][1])}")
+        if o.get("up_to"):
+            val, label, pct = o["up_to"]
+            lines.append(f"🎯 Can go up to {rupees(val)} ({label}, {pct:+d}%)")
+        elif o.get("week"):
+            lines.append("🎯 It's at or near its 52-week high: new highs are possible, but so is a pullback")
+        if o.get("watch"):
+            val, pct = o["watch"]
+            lines.append(f"⚠️ Careful below {rupees(val)} ({pct:+d}%): if it falls under this, the trend is getting weak")
+        ai = a.get("ai") or {}
+        if ai.get("trusted") and ai.get("prob_up") is not None:
+            p = ai["prob_up"]
+            d = "go up" if p >= 0.55 else "go down" if p <= 0.45 else "move sideways"
+            lines.append(f"🤖 AI ({ai['best']}, best of 3 for this stock): expects it to {d} next week")
+        elif ai.get("ok"):
+            lines.append("🤖 AI models: no reliable pattern for this stock, so they're left out")
+        lines.append("\n<i>Not financial advice. Ranges are where the price usually stays, not a promise.</i>")
+        return "\n".join(lines)
 
     def advice_text(self, a: dict, q) -> str:
         lines = [f"<b>{display_symbol(a['symbol'])}</b> · {html.escape(q.name)}",
@@ -424,8 +484,6 @@ class Bot:
             lines += ["• " + html.escape(r, quote=False) for r in c.get("reasons", [])]
             if c.get("risks"):
                 lines.append("<i>Risks:</i> " + html.escape("; ".join(c["risks"]), quote=False))
-        elif not a.get("claude_on"):
-            lines.append("\n🧠 Claude's view is off (the owner can switch it on, see /aimodels)")
         lines.append("\n<b>📈 AI price models</b>")
         lines += ["• " + html.escape(x, quote=False) for x in a.get("ai_lines", [])]
         lines.append("\n<b>📊 The data</b>")
@@ -454,12 +512,32 @@ class Bot:
             a = await analyse(self.engine.source, q, self.store.holdings.get(sym), deep=True)
             if note:
                 await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
-            return await self.send(chat_id, self.advice_text(a, q))
+            return await self.send(chat_id, self.simple_text(a, q),
+                                   buttons=[("🔍 Why? Show the reasoning", f"why:{sym}"[:64])])
         if not self.store.holdings:
             return await self.send(chat_id, "Send <code>/advice TCS</code> for any stock, or add your holdings "
                                             "(/import) to get a view on all of them.")
         await self.send(chat_id, f"🔎 Checking {len(self.store.holdings)} stocks, this takes a moment…")
         await self.send(chat_id, await self.portfolio_advice("📋 Buy / hold / sell on your holdings"))
+
+    async def c_why(self, chat_id, args):
+        """The full technical reasoning behind /advice."""
+        if not args:
+            return await self.send(chat_id, "Send <code>/why TCS</code> to see how the view on a stock was reached.")
+        sym, q = await self._resolve(chat_id, args)
+        if not q:
+            return
+        a = await analyse(self.engine.source, q, self.store.holdings.get(sym), deep=True)
+        o = a.get("outlook") or {}
+        text = self.advice_text(a, q)
+        if o.get("week"):
+            text += ("\n\n<b>📐 How the price ranges are worked out</b>\n"
+                     "From how much this stock moved each day over the last 3 months (its volatility), "
+                     "scaled to 5 and 21 trading days. About 2 times out of 3 the price stays inside. "
+                     "When the AI model is trusted, the range is shifted a little in the direction it expects. "
+                     "'Can go up to' is the nearest of the 52-week high and the analysts' target; "
+                     "'careful below' is the lowest close of the last 20 days.")
+        await self.send(chat_id, text)
 
     async def c_aimodels(self, chat_id, args):
         """Show how RNN, LSTM and GRU did in testing, per stock."""
@@ -495,10 +573,8 @@ class Bot:
             lines.append("\nBest model count: " + ", ".join(f"{k} {v}" for k, v in wins.items()))
         lines.append("\nℹ️ Only the best model for each stock is used, and only when it clearly beat a no-skill guess. "
                      "Stock prices are mostly noise, so 55-60% right is already good.")
-        lines.append(f"\n🧠 Claude: {'on, model ' + html.escape(llm.model()) if llm.enabled() else 'off'}")
-        if not llm.enabled() and self.store.is_admin(chat_id):
-            lines.append("To switch Claude on, add <code>ANTHROPIC_API_KEY</code> in Render → Environment "
-                         "(key from console.anthropic.com). Paid per use.")
+        if llm.enabled():
+            lines.append(f"\n🧠 Claude: on, model {html.escape(llm.model())}")
         await self.send(chat_id, "\n".join(lines))
 
     async def ai_warmup(self):
@@ -534,15 +610,12 @@ class Bot:
         order = {"SELL": 0, "BUY": 1, "HOLD": 2}
         results.sort(key=lambda a: (order[a["verdict"]], -abs(a["score"])))
         lines = [f"<b>{title}</b>"]
-        def word(v):
-            return "👍" if v > 0 else "👎" if v < 0 else "➖"
         for a in results:
-            p = a["parts"]
-            ai_word = word(p.get("ai", 0)) if (a.get("ai") or {}).get("trusted") else "…" if not a.get("ai") else "➖"
-            extra = f" Claude {word(p.get('claude', 0))}" if a.get("claude") and not a["claude"].get("error") else ""
-            lines.append(f"{self.VERDICT_ICON[a['verdict']]} <b>{display_symbol(a['symbol'])}</b> · "
-                         f"analysts {word(p['analysts'])} trend {word(p['trend'])} news {word(p['news'])} "
-                         f"AI {ai_word}{extra}")
+            q = self.engine.quotes.get(a["symbol"])
+            o = a.get("outlook") or {}
+            rng = f" · next week {rupees(o['week'][0])} to {rupees(o['week'][1])}" if o.get("week") else ""
+            lines.append(f"{self.VERDICT_ICON[a['verdict']]} <b>{display_symbol(a['symbol'])}</b>"
+                         + (f" {rupees(q.price)}" if q else "") + rng)
         changes = []
         last = self.store.data.setdefault("last_verdicts", {})
         for a in results:
@@ -552,7 +625,8 @@ class Bot:
         self.store.save()
         if changes:
             lines.append("\n<b>Changed since last check:</b> " + ", ".join(changes))
-        lines.append("\nFull reasons for one stock: <code>/advice SYMBOL</code>\n" + self.DISCLAIMER)
+        lines.append("\nMore on one stock: <code>/advice TCS</code> · how it was decided: <code>/why TCS</code>\n"
+                     "<i>Not financial advice.</i>")
         return "\n".join(lines)
 
     async def c_brief(self, chat_id, args):

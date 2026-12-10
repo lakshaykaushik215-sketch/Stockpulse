@@ -323,12 +323,26 @@ const adviceCache = {};
 function adviceHtml(sym) {
   const a = adviceCache[sym];
   if (!a) return `<button class="btn ghost" data-advice="${esc(sym)}">Should I buy, hold or sell?</button>`;
-  if (a === "loading") return `<span class="muted">Checking analysts, trend, news, AI models and Claude… (the first check on a stock can take a minute)</span>`;
+  if (a === "loading") return `<span class="muted">Checking analysts, trend, news and AI models… (the first check on a stock can take a minute)</span>`;
   if (a.error) return `<span class="muted">Couldn't get a view right now.</span>`;
   const c = a.claude && !a.claude.error ? a.claude : null;
-  return `<div><span class="verdict ${esc(a.verdict)}">${esc(a.verdict)}</span><span class="muted">confidence ${esc(a.confidence)} · score ${a.score > 0 ? "+" : ""}${esc(a.score)}</span></div>
-    ${a.personal ? `<div style="margin-top:8px">${esc(a.personal)}</div>` : ""}
-    <div style="margin-top:10px"><b>How this answer was reached</b></div>
+  const o = a.outlook || {};
+  const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
+  const ai = a.ai || {};
+  const aiLine = ai.trusted && ai.prob_up != null
+    ? `AI (${esc(ai.best)}, best of 3 for this stock): expects it to ${ai.prob_up >= 0.55 ? "go up" : ai.prob_up <= 0.45 ? "go down" : "move sideways"} next week`
+    : ai.ok ? "AI models: no reliable pattern for this stock, so they're left out" : "";
+  const todo = { BUY: "Good time to buy.", HOLD: "Wait. Not a clear buy right now.", SELL: "Avoid buying now." }[a.verdict];
+  const simple = `<div><span class="verdict ${esc(a.verdict)}">${esc(a.verdict)}</span> ${esc(o.line || "")}</div>
+    <div style="margin-top:6px"><b>👉 ${esc(a.personal ? a.personal : todo)}</b></div>
+    <ul>
+      ${o.week ? `<li>Next week: likely ${r(o.week[0])} to ${r(o.week[1])}</li><li>Next month: likely ${r(o.month[0])} to ${r(o.month[1])}</li>` : ""}
+      ${o.up_to ? `<li>Can go up to ${r(o.up_to[0])} (${esc(o.up_to[1])}, ${o.up_to[2] > 0 ? "+" : ""}${o.up_to[2]}%)</li>` : ""}
+      ${o.watch ? `<li>Careful below ${r(o.watch[0])} (${o.watch[1]}%): under this the trend is getting weak</li>` : ""}
+      ${aiLine ? `<li>${aiLine}</li>` : ""}
+    </ul>
+    <details style="margin-top:8px"><summary style="cursor:pointer"><b>Why? Show the reasoning</b></summary>`;
+  return simple + `
     <ul>${(a.why || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
     ${c ? `<div style="margin-top:10px"><b>Claude's view: ${esc(c.verdict)}</b> <span class="muted">(${esc(c.confidence)} confidence)</span></div>
       <div style="margin-top:4px">${esc(c.summary)}</div>
@@ -339,7 +353,9 @@ function adviceHtml(sym) {
     <div style="margin-top:10px"><b>The data</b></div>
     <ul>${a.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
     ${a.headlines.length ? `<ul>${a.headlines.map((h) => `<li>${h.tone > 0 ? "➕" : h.tone < 0 ? "➖" : "▫️"} <a href="${esc(h.link)}" target="_blank" rel="noopener">${esc(h.title)}</a></li>`).join("")}</ul>` : ""}
-    <div class="fine">Combines analysts, trend, news, AI price models and Claude. Not financial advice.</div>`;
+    <div class="muted">Price ranges come from how much this stock usually moves; about 2 times out of 3 the price stays inside.</div>
+    </details>
+    <div class="fine">Not financial advice.</div>`;
 }
 async function loadAdvice(sym) {
   adviceCache[sym] = "loading"; renderDetail();
