@@ -14,6 +14,8 @@ DEFAULT = {
     "move_marks": {},        # symbol -> last % change we alerted on
     "seen_news": [],
     "settings": {"updates": "hourly", "move_pct": None},
+    "lots": {},              # symbol -> [{"qty", "price", "date" (YYYY-MM-DD or None)}], oldest first
+    "trades": [],            # sells: {"symbol","qty","price","date","cost","st","lt","unknown"}
 }
 
 
@@ -38,36 +40,99 @@ class Store:
     def holdings(self) -> dict:
         return self.data["holdings"]
 
-    def buy(self, sym: str, qty: float, price: float):
-        h = self.holdings.get(sym, {"qty": 0, "avg": 0})
-        new_qty = h["qty"] + qty
-        h["avg"] = round((h["qty"] * h["avg"] + qty * price) / new_qty, 4) if new_qty else 0
-        h["qty"] = new_qty
-        self.holdings[sym] = h
+    # ---- lots (each purchase, for tax) ----
+    def lots(self, sym: str) -> list:
+        lots = self.data.setdefault("lots", {})
+        h = self.holdings.get(sym)
+        have = sum(l["qty"] for l in lots.get(sym, []))
+        if h and abs(have - h["qty"]) > 1e-9:       # older data without lots: one lot, date unknown
+            lots[sym] = [{"qty": h["qty"], "price": h["avg"], "date": None}]
+        if not h:
+            lots.pop(sym, None)
+        return lots.get(sym, [])
+
+    def _sync_holding(self, sym: str):
+        lots = self.data["lots"].get(sym, [])
+        qty = sum(l["qty"] for l in lots)
+        if qty <= 1e-9:
+            self.holdings.pop(sym, None)
+            self.data["lots"].pop(sym, None)
+        else:
+            self.holdings[sym] = {"qty": round(qty, 6),
+                                  "avg": round(sum(l["qty"] * l["price"] for l in lots) / qty, 4)}
+
+    def buy(self, sym: str, qty: float, price: float, when: str | None = None):
+        from .tax import today
+        lots = self.lots(sym)
+        lots.append({"qty": qty, "price": price, "date": when or today()})
+        lots.sort(key=lambda l: l["date"] or "0000")
+        self.data["lots"][sym] = lots
+        self._sync_holding(sym)
         self.save()
 
-    def set_holdings(self, items: dict[str, tuple[float, float]], replace_all: bool = False):
-        """Bulk import: set exact qty/avg for each symbol (no averaging)."""
+    def set_holdings(self, items: dict, replace_all: bool = False):
+        """Bulk import: set exact qty/avg (and optional buy date) for each symbol, no averaging."""
         if replace_all:
             self.holdings.clear()
-        for sym, (qty, avg) in items.items():
-            self.holdings[sym] = {"qty": qty, "avg": round(avg, 4)}
+            self.data["lots"] = {}
+        for sym, v in items.items():
+            qty, avg = v[0], v[1]
+            when = v[2] if len(v) > 2 else None
+            self.data.setdefault("lots", {})[sym] = [{"qty": qty, "price": round(avg, 4), "date": when}]
+            self._sync_holding(sym)
         self.save()
+
+    def set_buy_date(self, sym: str, when: str) -> bool:
+        lots = self.lots(sym)
+        undated = [l for l in lots if not l["date"]] or lots
+        if not undated:
+            return False
+        for l in undated:
+            l["date"] = when
+        lots.sort(key=lambda l: l["date"] or "0000")
+        self.save()
+        return True
 
     @property
     def settings(self) -> dict:
         self.data.setdefault("settings", {"updates": "hourly", "move_pct": None})
         return self.data["settings"]
 
-    def sell(self, sym: str, qty: float | None = None) -> bool:
+    def sell(self, sym: str, qty: float | None = None, price: float | None = None,
+             when: str | None = None) -> dict | None:
+        """FIFO sell. Records the trade with short/long-term gains when a price is given."""
+        from .tax import is_long_term, today
         if sym not in self.holdings:
-            return False
-        if qty is None or qty >= self.holdings[sym]["qty"]:
-            del self.holdings[sym]
-        else:
-            self.holdings[sym]["qty"] -= qty
+            return None
+        lots = self.lots(sym)
+        qty = min(qty or self.holdings[sym]["qty"], self.holdings[sym]["qty"])
+        when = when or today()
+        left, cost, st, lt, unknown = qty, 0.0, 0.0, 0.0, 0.0
+        for l in lots:
+            if left <= 1e-9:
+                break
+            take = min(l["qty"], left)
+            c = take * l["price"]
+            cost += c
+            if price is not None:
+                g = take * price - c
+                term = is_long_term(l["date"], when)
+                if term is None:
+                    unknown += g
+                elif term:
+                    lt += g
+                else:
+                    st += g
+            l["qty"] -= take
+            left -= take
+        self.data["lots"][sym] = [l for l in lots if l["qty"] > 1e-9]
+        self._sync_holding(sym)
+        trade = {"symbol": sym, "qty": qty, "price": price, "date": when, "cost": round(cost, 2),
+                 "st": round(st, 2), "lt": round(lt, 2), "unknown": round(unknown, 2)}
+        if price is not None:
+            self.data.setdefault("trades", []).append(trade)
         self.save()
-        return True
+        return trade
 
     # ---- watchlist ----
     @property

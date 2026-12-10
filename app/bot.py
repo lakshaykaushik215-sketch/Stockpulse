@@ -14,6 +14,7 @@ from .config import display_symbol, normalize_symbol
 from .engine import PriceEngine
 from .analysis import analyse
 from .importer import parse_file, parse_text
+from . import tax
 from .news import ago, news_for
 from .store import Store, portfolio_summary
 
@@ -49,8 +50,10 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /web — your private link to the live dashboard
 
 <b>Portfolio</b>
-/buy INFY 10 1540 — add 10 shares bought at ₹1540
-/sell INFY 5 — remove 5 shares (no number = all)
+/buy INFY 10 1540 — add 10 shares bought at ₹1540 (add a date at the end for older buys)
+/sell INFY 5 1650 — record a sale (price optional; date optional at the end)
+/pnl — booked profit, short/long-term split and estimated tax this financial year
+/trades — your past sells · /buydate INFY 2024-03-15 — set a buy date
 /import — add many stocks at once (paste a list or send your broker's holdings file)
 /portfolio — holdings, P&amp;L and today's change
 /live portfolio — portfolio that keeps updating
@@ -160,7 +163,7 @@ class Bot:
                 ("p", "Live quote: /p RELIANCE"), ("live", "Auto-updating quote or portfolio"),
                 ("portfolio", "Holdings and P&L"), ("market", "Indices and movers"),
                 ("news", "News for your stocks"), ("buy", "Add holding: /buy INFY 10 1540"),
-                ("sell", "Remove holding"), ("import", "Add many stocks at once"),
+                ("sell", "Record a sale"), ("pnl", "Profit and tax this year"), ("trades", "Past sells"), ("import", "Add many stocks at once"),
                 ("advice", "Buy, hold or sell?"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
                 ("highalert", "When to alert on new highs"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
                 ("watchlist", "Show watchlist"), ("alert", "Price alert"),
@@ -207,6 +210,7 @@ class Bot:
                 "/live": self.c_live, "/stop": self.c_stop,
                 "/portfolio": self.c_portfolio, "/pf": self.c_portfolio,
                 "/buy": self.c_buy, "/add": self.c_buy, "/sell": self.c_sell, "/remove": self.c_sell,
+                "/buydate": self.c_buydate, "/pnl": self.c_pnl, "/tax": self.c_pnl, "/trades": self.c_trades,
                 "/watch": self.c_watch, "/unwatch": self.c_unwatch, "/watchlist": self.c_watchlist,
                 "/alert": self.c_alert, "/alerts": self.c_alerts, "/delalert": self.c_delalert,
                 "/news": self.c_news, "/market": self.c_market, "/search": self.c_search,
@@ -230,7 +234,8 @@ class Bot:
     IMPORT_HELP = ("<b>Add many stocks at once</b>\n\n"
                    "Send one stock per line: <i>name or symbol, quantity, buy price</i>. For example:\n"
                    "<code>/import\nRELIANCE 10 1250\nINFY 5 1500\nTata Motors 20 760\nHDFCBANK 12</code>\n\n"
-                   "Buy price is optional (today's price is used if you leave it out). "
+                   "Buy price is optional (today's price is used if you leave it out). You can add the buy date "
+                   "at the end, e.g. <code>INFY 5 1500 2024-03-15</code>, for tax tracking. "
                    "You can also just paste the list without /import.\n\n"
                    "<b>Or send your broker's holdings file</b> (CSV or Excel) right here in the chat: "
                    "Zerodha Console, Groww, Upstox, Angel One and most others work.\n\n"
@@ -280,20 +285,24 @@ class Bot:
                 q = await self.engine.get(sym)
                 avg = q.price if q else 0
             if sym in items:                     # same stock twice: combine
-                oq, oa = items[sym]
+                oq, oa, od = items[sym]
                 avg = (oq * oa + r["qty"] * avg) / (oq + r["qty"])
-                r = r | {"qty": oq + r["qty"]}
-            items[sym] = (r["qty"], avg)
+                r = r | {"qty": oq + r["qty"], "date": min(filter(None, [od, r.get("date")]), default=None)}
+            items[sym] = (r["qty"], avg, r.get("date"))
         if items:
             self.store.set_holdings(items, replace_all=replace_all)
         lines = [f"✅ Imported {len(items)} stock{'s' if len(items) != 1 else ''}"
                  + (" (replaced your old list)" if replace_all and items else "")]
-        lines += [f"• {display_symbol(sym)}: {q:g} @ {inr(a)}" for sym, (q, a) in list(items.items())[:40]]
+        lines += [f"• {display_symbol(sym)}: {q:g} @ {inr(a)}" + (f" (bought {d})" if d else "")
+                  for sym, (q, a, d) in list(items.items())[:40]]
         if len(items) > 40:
             lines.append(f"…and {len(items) - 40} more")
         if missing:
             lines.append("\n⚠️ Couldn't match these, add them with /buy SYMBOL QTY PRICE:")
             lines += [f"• {html.escape(str(m))}" for m in missing[:20]]
+        if any(not d for (_, _, d) in items.values()):
+            lines.append("\nℹ️ For tax (short vs long term) I need buy dates. Add a date to each line "
+                         "(e.g. <code>INFY 5 1500 2024-03-15</code>) or set it later with <code>/buydate INFY 2024-03-15</code>.")
         lines.append("\nSee everything with /portfolio")
         if note:
             await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
@@ -712,26 +721,112 @@ class Bot:
         await self.send(chat_id, "Stopped live updates.")
 
     async def c_buy(self, chat_id, args):
+        rest, when = tax.pull_date(" ".join(args))
+        args = rest.split()
         if len(args) < 2:
-            return await self.send(chat_id, "Usage: /buy SYMBOL QTY [PRICE]\nExample: /buy INFY 10 1540\n"
-                                            "If you leave out the price, today's price is used.")
+            return await self.send(chat_id, "Usage: /buy SYMBOL QTY [PRICE] [DATE]\nExample: <code>/buy INFY 10 1540</code> "
+                                            "or <code>/buy INFY 10 1540 2024-03-15</code>\n"
+                                            "No price = today's price. No date = today.")
         sym, q = await self._resolve(chat_id, args[:1])
         if not q:
             return
         qty = float(args[1])
-        price = float(args[2]) if len(args) > 2 else q.price
-        self.store.buy(sym, qty, price)
+        price = float(args[2].replace(",", "")) if len(args) > 2 else q.price
+        self.store.buy(sym, qty, price, when)
         h = self.store.holdings[sym]
-        await self.send(chat_id, f"✅ Added {qty:g} × <b>{display_symbol(sym)}</b> @ {inr(price)}\n"
+        await self.send(chat_id, f"✅ Bought {qty:g} × <b>{display_symbol(sym)}</b> @ {inr(price)} on {when or tax.today()}\n"
                                  f"Now holding {h['qty']:g} @ avg {inr(h['avg'])}")
 
     async def c_sell(self, chat_id, args):
+        rest, when = tax.pull_date(" ".join(args))
+        args = rest.split()
         if not args:
-            return await self.send(chat_id, "Usage: /sell SYMBOL [QTY]")
+            return await self.send(chat_id, "Usage: /sell SYMBOL [QTY] [PRICE] [DATE]\n"
+                                            "Example: <code>/sell INFY 5 1650</code> (no price = today's price, "
+                                            "no quantity = all, no date = today)")
         sym = normalize_symbol(args[0])
+        if sym not in self.store.holdings:
+            return await self.send(chat_id, "You don't hold that stock. See /portfolio")
         qty = float(args[1]) if len(args) > 1 else None
-        ok = self.store.sell(sym, qty)
-        await self.send(chat_id, f"✅ Updated {display_symbol(sym)}" if ok else "You don't hold that stock.")
+        if len(args) > 2:
+            price = float(args[2].replace(",", ""))
+        else:
+            q = await self.engine.get(sym)
+            price = q.price if q else None
+        t = self.store.sell(sym, qty, price, when)
+        gain = (t["qty"] * t["price"] - t["cost"]) if t["price"] else 0
+        lines = [f"✅ Sold {t['qty']:g} × <b>{display_symbol(sym)}</b> @ {inr(t['price'])} on {t['date']}",
+                 f"Realised profit {arrow(gain)} {signed(gain, gain / t['cost'] * 100 if t['cost'] else 0)}"]
+        parts = [f"short-term {signed(t['st'])}" if t["st"] else "", f"long-term {signed(t['lt'])}" if t["lt"] else "",
+                 f"unknown term {signed(t['unknown'])}" if t["unknown"] else ""]
+        if any(parts):
+            lines.append("(" + ", ".join(p for p in parts if p) + ")")
+        if t["unknown"]:
+            lines.append("ℹ️ Buy date unknown for some shares, so I can't tell short- or long-term. "
+                         "Next time set it first with /buydate.")
+        left = self.store.holdings.get(sym)
+        lines.append(f"Still holding {left['qty']:g} @ {inr(left['avg'])}" if left else "Position closed.")
+        lines.append("Tax so far this year: /pnl")
+        await self.send(chat_id, "\n".join(lines))
+
+    async def c_buydate(self, chat_id, args):
+        rest, when = tax.pull_date(" ".join(args))
+        if not rest or not when:
+            return await self.send(chat_id, "Usage: <code>/buydate INFY 2024-03-15</code> (sets the buy date for "
+                                            "shares whose date is unknown)")
+        sym = normalize_symbol(rest.split()[0])
+        ok = sym in self.store.holdings and self.store.set_buy_date(sym, when)
+        await self.send(chat_id, f"✅ {display_symbol(sym)} buy date set to {when}" if ok else "You don't hold that stock.")
+
+    async def c_trades(self, chat_id, args):
+        tr = self.store.data.get("trades", [])
+        if not tr:
+            return await self.send(chat_id, "No sells recorded yet. Record one with <code>/sell INFY 5 1650</code>")
+        lines = ["<b>Your sells</b> (latest first)"]
+        for t in sorted(tr, key=lambda t: t["date"], reverse=True)[:25]:
+            g = t["st"] + t["lt"] + t["unknown"]
+            lines.append(f"{t['date']} · {display_symbol(t['symbol'])} {t['qty']:g} @ {inr(t['price'])} → {signed(g)}")
+        await self.send(chat_id, "\n".join(lines))
+
+    async def c_pnl(self, chat_id, args):
+        fy = args[0] if args and re.fullmatch(r"\d{4}-\d{2}", args[0]) else tax.current_fy()
+        trades = [t for t in self.store.data.get("trades", []) if tax.fy_of(t["date"]) == fy]
+        st = sum(t["st"] for t in trades)
+        lt = sum(t["lt"] for t in trades)
+        unk = sum(t["unknown"] for t in trades)
+        est = tax.tax_estimate(st + unk, lt)      # unknown holding period counted as short-term (safer)
+        all_real = sum(t["st"] + t["lt"] + t["unknown"] for t in self.store.data.get("trades", []))
+        # unrealised, split by holding period as if sold today
+        ust = ult = uunk = 0.0
+        for sym in list(self.store.holdings):
+            q = await self.engine.get(sym)
+            if not q:
+                continue
+            for l in self.store.lots(sym):
+                g = l["qty"] * (q.price - l["price"])
+                term = tax.is_long_term(l["date"], tax.today())
+                if term is None:
+                    uunk += g
+                elif term:
+                    ult += g
+                else:
+                    ust += g
+        lines = [f"<b>💰 Profit &amp; tax, FY {fy}</b> (Apr to Mar)",
+                 "", "<b>Booked (sold)</b>",
+                 f"Short-term: {signed(st)}", f"Long-term: {signed(lt)}"]
+        if unk:
+            lines.append(f"Unknown term: {signed(unk)} (counted as short-term in the estimate; set buy dates with /buydate before selling)")
+        lines += [f"<b>Estimated tax: {inr(est['total_tax'])}</b>",
+                  f"  STCG 20%: {inr(est['st_tax'])} · LTCG 12.5% on {inr(est['lt_taxable'])}: {inr(est['lt_tax'])} · +4% cess",
+                  f"  Tax-free long-term gain left this year: {inr(est['exempt_left'])} (of ₹1,25,000)",
+                  "", "<b>Not sold yet (if you sold today)</b>",
+                  f"Short-term: {signed(ust)} · Long-term: {signed(ult)}" + (f" · Unknown: {signed(uunk)}" if uunk else "")]
+        if ult > 0 and est["exempt_left"] > 0:
+            lines.append(f"💡 You could book up to {inr(min(ult, est['exempt_left']))} of long-term gains tax-free this year.")
+        lines += ["", f"All-time booked profit: {signed(all_real)}  ·  /trades for the list",
+                  "<i>Estimate only: excludes surcharge, brokerage, STT and pre-2018 grandfathering. "
+                  "Check with a CA before filing.</i>"]
+        await self.send(chat_id, "\n".join(lines))
 
     async def c_watch(self, chat_id, args):
         sym, q = await self._resolve(chat_id, args)
@@ -915,8 +1010,9 @@ class Bot:
                 self.store.data["holdings"] = data.get("h", {})
                 self.store.data["watchlist"] = data.get("w", self.store.watchlist)
                 self.store.data["alerts"] = data.get("a", [])
-                if data.get("s"):
-                    self.store.data["settings"] = data["s"]
+                for short, key in (("s", "settings"), ("l", "lots"), ("t", "trades"), ("k", "angel_tokens")):
+                    if data.get(short):
+                        self.store.data[key] = data[short]
                 self.store.save()
                 log.info("Restored %d holdings from the Telegram backup", len(self.store.holdings))
             return
@@ -946,7 +1042,8 @@ class Bot:
             return
         d = self.store.data
         body = json.dumps({"o": owners, "h": d["holdings"], "w": d["watchlist"], "a": d["alerts"],
-                           "s": d.get("settings", {})}, separators=(",", ":"))
+                           "s": d.get("settings", {}), "l": d.get("lots", {}), "t": d.get("trades", []),
+                           "k": d.get("angel_tokens", {})}, separators=(",", ":"))
         text = self.BACKUP_HEAD + "\n\n" + body
         if text == self._backup_text:
             return

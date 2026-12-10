@@ -31,7 +31,9 @@ def parse_text(text: str) -> tuple[list[dict], list[str]]:
         line = raw.strip()
         if not line or line.startswith("/"):
             continue
-        clean = re.sub(r"(?i)\brs\.?|₹|inr", " ", line)
+        from .tax import pull_date
+        clean, when = pull_date(line)
+        clean = re.sub(r"(?i)\brs\.?|₹|inr", " ", clean)
         clean = re.sub(r"\s[-–—]+(?=\s)", " ", clean)            # 'SBIN - 50 - 610' -> 'SBIN 50 610'
         all_thousands = all(re.match(r"\d,\d", clean[max(0, i - 1):i + 2]) for i, c in enumerate(clean) if c == ",")
         if all_thousands or ", " in clean:
@@ -50,7 +52,7 @@ def parse_text(text: str) -> tuple[list[dict], list[str]]:
         if qty <= 0:
             bad.append(line)
             continue
-        rows.append({"query": " ".join(toks), "qty": qty, "avg": avg, "line": line})
+        rows.append({"query": " ".join(toks), "qty": qty, "avg": avg, "line": line, "date": when})
     return rows, bad
 
 

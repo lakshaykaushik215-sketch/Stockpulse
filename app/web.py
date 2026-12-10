@@ -115,7 +115,7 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
 
     @app.delete("/api/holdings/{raw}")
     async def del_holding(raw: str):
-        return {"ok": store.sell(normalize_symbol(raw))}
+        return {"ok": store.sell(normalize_symbol(raw)) is not None}
 
     @app.post("/api/watchlist/{raw}")
     async def add_watch(raw: str):

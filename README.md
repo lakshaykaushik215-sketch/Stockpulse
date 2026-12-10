@@ -78,6 +78,26 @@ Online notes:
 - Free servers lose their files on restart, so your portfolio, watchlist and alerts are also saved as a pinned message in your bot chat and restored automatically. Don't delete or unpin that message.
 - The dashboard is locked. Only the link from `/web` opens it.
 
+## Real-time prices with Angel One (free)
+
+With an Angel One account the bot gets live exchange prices instead of Yahoo's delayed ones, and logs in by itself every day.
+
+1. Open **smartapi.angelone.in**, sign up with your Angel One client ID, then **Create an App**: type **Market Feeds API**, any name, redirect URL `https://example.com`. Copy the **API Key**.
+2. Open **smartapi.angelbroking.com/enable-totp**, enter your client ID and PIN, then the OTP. Copy the **TOTP key** text shown with the QR code. If only a QR shows, scan it with Google Lens: the key is the part after `secret=`.
+3. In Render, open your **stockpulse** service, then **Environment**, and add `ANGEL_API_KEY`, `ANGEL_CLIENT_CODE` (your client ID), `ANGEL_PIN` and `ANGEL_TOTP_SECRET`. Tap **Save, rebuild and deploy**.
+4. Send `/status` to the bot. It should say **Angel One live**.
+
+Charts, search, analyst data and news still come from Yahoo and Google News.
+
+## Sells, profit and tax
+
+- `/buy INFY 10 1540 2024-03-15`: buy with a date (needed to know short vs long term)
+- `/sell INFY 5 1650`: records the sale (first-in, first-out) and shows realised profit split into short- and long-term
+- `/pnl`: booked profit this financial year, estimated tax (STCG 20%, LTCG 12.5% above ₹1.25 lakh, +4% cess, loss set-off), and how much long-term gain you can still book tax-free
+- `/trades`: list of sells · `/buydate INFY 2024-03-15`: fill in a missing buy date
+
+Estimates only: surcharge, brokerage, STT and pre-2018 grandfathering are not included.
+
 ## Run it on a Windows/Mac/Linux computer instead
 
 You need Python 3.10 or newer from https://www.python.org/downloads/ (on Windows, tick **"Add python.exe to PATH"** in the installer).
