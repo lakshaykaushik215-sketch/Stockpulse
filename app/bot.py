@@ -66,6 +66,13 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /portfolio — holdings, P&amp;L and today's change
 /live portfolio — portfolio that keeps updating
 
+<b>Stop loss &amp; targets</b> (alerts only, nothing is traded for you)
+/stoploss INFY 1450 — tell me when it falls to ₹1450 (or <code>5%</code> below today)
+/target INFY 1800 — tell me when it reaches ₹1800, so you can sell
+/buyat TCS 3200 — tell me when it drops to a price you'd buy at
+/trail INFY 5% — a stop loss that moves up with the price
+/plans — see and remove them
+
 <b>Watchlist &amp; alerts</b>
 /watch TCS · /unwatch TCS · /watchlist
 /alert TCS above 3600 · /alert TCS below 3300
@@ -232,7 +239,8 @@ class Bot:
                 ("portfolio", "Holdings and P&L"), ("market", "Indices and movers"),
                 ("news", "News for your stocks"), ("buy", "Add holding: /buy INFY 10 1540"),
                 ("sell", "Record a sale"), ("pnl", "Profit and tax this year"), ("trades", "Past sells"), ("import", "Add many stocks at once"),
-                ("menu", "Show the button menu"), ("events", "Results, dividends, splits"), ("growth", "Growth chart vs Nifty"),
+                ("menu", "Show the button menu"), ("plans", "Stop losses and targets"), ("stoploss", "Set a stop loss"),
+                ("target", "Set a target price"), ("events", "Results, dividends, splits"), ("growth", "Growth chart vs Nifty"),
                 ("mf", "Mutual funds"), ("advice", "Buy, hold or sell?"), ("why", "Reasoning behind a view"), ("aimodels", "AI model test results"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
                 ("highalert", "When to alert on new highs"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
                 ("watchlist", "Show watchlist"), ("alert", "Price alert"),
@@ -331,6 +339,9 @@ class Bot:
                 "/advice": self.c_advice, "/signal": self.c_advice, "/analyse": self.c_advice,
                 "/analyze": self.c_advice, "/brief": self.c_brief, "/aimodels": self.c_aimodels, "/ai": self.c_aimodels,
                 "/why": self.c_why, "/reason": self.c_why, "/reasoning": self.c_why,
+                "/stoploss": self.c_stoploss, "/sl": self.c_stoploss, "/target": self.c_target,
+                "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
+                "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
@@ -560,8 +571,12 @@ class Bot:
             a = await analyse(self.engine.source, q, self.store.holdings.get(sym), deep=True)
             if note:
                 await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
-            return await self.send(chat_id, self.simple_text(a, q),
-                                   buttons=[("🔍 Why? Show the reasoning", f"why:{sym}"[:64])])
+            rows = [[("🔍 Why? Show the reasoning", f"why:{sym}"[:64])]]
+            if sym in self.store.holdings:
+                rows.append([("🛑 Set stop loss", f"/setlevel sl {sym}"), ("🎯 Set target", f"/setlevel target {sym}")])
+            else:
+                rows.append([("🛒 Alert me to buy at…", f"/setlevel buy {sym}")])
+            return await self.send(chat_id, self.simple_text(a, q), buttons=rows)
         if not self.store.holdings:
             return await self.send(chat_id, "Send <code>/advice TCS</code> for any stock, or add your holdings "
                                             "(/import) to get a view on all of them.")
@@ -589,6 +604,258 @@ class Bot:
                      "'Can go up to' is the nearest of the 52-week high and the analysts' target; "
                      "'careful below' is the lowest close of the last 20 days.")
         await self.send(chat_id, text)
+
+    # ---------- stop loss / target / buy-at ----------
+    LEVEL_NAMES = {"sl": "🛑 Stop loss", "target": "🎯 Target", "buy": "🛒 Buy at", "trail": "🪜 Trailing stop"}
+
+    def _parse_level(self, raw: str, price: float, kind: str) -> float | None:
+        """'1450' → 1450; '5%' → 5% below (stop loss / buy) or above (target) today's price."""
+        raw = raw.strip().replace(",", "").replace("₹", "").lower()
+        m = re.fullmatch(r"([+-]?\d+(?:\.\d+)?)\s*%", raw)
+        if m and price:
+            pct = abs(float(m.group(1)))
+            return round(price * (1 + pct / 100) if kind == "target" else price * (1 - pct / 100), 2)
+        try:
+            v = float(raw)
+        except ValueError:
+            return None
+        return v if v > 0 else None
+
+    def plans(self) -> dict:
+        return self.store.data.setdefault("plans", {})
+
+    async def _set_level(self, chat_id, kind: str, args):
+        usage = {"sl": "<code>/stoploss INFY 1450</code> or <code>/stoploss INFY 5%</code> (5% below today's price)",
+                 "target": "<code>/target INFY 1800</code> or <code>/target INFY 10%</code> (10% above today's price)",
+                 "buy": "<code>/buyat INFY 1400</code> or <code>/buyat INFY 5%</code> (when it falls 5%)",
+                 "trail": "<code>/trail INFY 5%</code>: stop loss that follows the price up, always 5% below its highest point"}[kind]
+        if len(args) < 2:
+            return await self.send(chat_id, "Usage: " + usage)
+        sym, q = await self._resolve(chat_id, args[:1])
+        if not q:
+            return
+        if args[1].lower() in ("off", "remove", "delete", "0"):
+            return await self.c_clearlevel(chat_id, [kind, sym])
+        p = self.plans().setdefault(sym, {})
+        if kind == "trail":
+            m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*%?", args[1].strip())
+            if not m or not 0.5 <= float(m.group(1)) <= 50:
+                return await self.send(chat_id, "Send a percentage from 0.5 to 50, like " + usage)
+            p["trail"] = float(m.group(1))
+            p["trail_high"] = q.price
+            p["sl"] = round(q.price * (1 - p["trail"] / 100), 2)
+            p.pop("sl_hit", None)
+            level = p["sl"]
+        else:
+            level = self._parse_level(args[1], q.price, kind)
+            if not level:
+                return await self.send(chat_id, "I couldn't read that price. Example: " + usage)
+            if kind == "sl" and level >= q.price:
+                return await self.send(chat_id, f"A stop loss must be below today's price ({rupees(q.price)}). "
+                                                "Use a target for a price above.")
+            if kind == "target" and level <= q.price:
+                return await self.send(chat_id, f"A target must be above today's price ({rupees(q.price)}).")
+            if kind == "buy" and level >= q.price:
+                return await self.send(chat_id, f"It's already at {rupees(q.price)}, below that. "
+                                                "A buy-at alert is for a lower price than today.")
+            p[kind] = level
+            p.pop(kind + "_hit", None)
+            if kind == "sl":
+                p.pop("trail", None)
+        self.store.save()
+        gap = (level / q.price - 1) * 100
+        name = self.LEVEL_NAMES["trail" if kind == "trail" else kind]
+        extra = ""
+        h = self.store.holdings.get(sym)
+        if h and kind in ("sl", "trail", "target"):
+            pl = (level - h["avg"]) * h["qty"]
+            extra = (f"\nIf it gets there, selling all {h['qty']:g} would be a "
+                     + (f"profit of {rupees(pl)}" if pl >= 0 else f"loss of {rupees(-pl)}") + ".")
+        if kind == "trail":
+            extra += f"\nIt moves up as the price rises, always {p['trail']:g}% below the highest price."
+        await self.send(chat_id, f"✅ {name} for <b>{display_symbol(sym)}</b> set at <b>{rupees(level)}</b> "
+                                 f"({gap:+.0f}% from today's {rupees(q.price)}).{extra}\n"
+                                 "I'll message you the moment the price gets there.",
+                        buttons=[("📋 All my levels", "/plans")])
+
+    async def c_stoploss(self, chat_id, args):
+        await self._set_level(chat_id, "sl", args)
+
+    async def c_target(self, chat_id, args):
+        await self._set_level(chat_id, "target", args)
+
+    async def c_buyat(self, chat_id, args):
+        await self._set_level(chat_id, "buy", args)
+
+    async def c_trail(self, chat_id, args):
+        await self._set_level(chat_id, "trail", args)
+
+    async def c_setlevel(self, chat_id, args):
+        """Button flow: ask for the price, with a suggestion."""
+        if len(args) < 2 or args[0] not in ("sl", "target", "buy", "trail"):
+            return
+        kind, sym = args[0], normalize_symbol(args[1])
+        q = await self.engine.get(sym)
+        if not q:
+            return await self.send(chat_id, "Couldn't get a price for that stock right now.")
+        cmd = {"sl": "/stoploss", "target": "/target", "buy": "/buyat", "trail": "/trail"}[kind]
+        self.convo[chat_id] = {"step": "ask", "prefix": f"{cmd} {sym} "}
+        hint = {"sl": "a price below today's, like", "target": "a price above today's, like",
+                "buy": "the lower price you'd buy at, like", "trail": "how far below the highest price, like"}[kind]
+        ex = {"sl": rupees(q.price * 0.95).lstrip("₹"), "target": rupees(q.price * 1.1).lstrip("₹"),
+              "buy": rupees(q.price * 0.95).lstrip("₹"), "trail": "5%"}[kind]
+        lines = [f"{self.LEVEL_NAMES[kind]} for <b>{display_symbol(sym)}</b> (now {rupees(q.price)})",
+                 f"Send {hint} <code>{ex}</code>" + ("" if kind == "trail" else ", or a percentage like <code>5%</code>")]
+        try:
+            a = await analyse(self.engine.source, q, self.store.holdings.get(sym))
+            o = a.get("outlook") or {}
+            if kind == "sl" and o.get("watch") and o["watch"][1] >= -15:
+                lines.append(f"💡 Suggestion: {rupees(o['watch'][0])} ({o['watch'][1]:+d}%), the recent low: "
+                             "below it the trend is getting weak")
+            if kind == "target" and o.get("up_to"):
+                lines.append(f"💡 Suggestion: {rupees(o['up_to'][0])} ({o['up_to'][1]}, {o['up_to'][2]:+d}%)")
+            if kind == "buy" and o.get("week"):
+                lines.append(f"💡 This week it usually stays above {rupees(o['week'][0])}")
+        except Exception:  # noqa: BLE001
+            pass
+        await self.send(chat_id, "\n".join(lines))
+
+    async def c_clearlevel(self, chat_id, args):
+        if len(args) < 2:
+            return
+        kind, sym = args[0], normalize_symbol(args[1])
+        p = self.plans().get(sym)
+        if not p:
+            return await self.send(chat_id, "Nothing set for that stock.")
+        keys = {"sl": ("sl", "sl_hit", "trail", "trail_high"), "trail": ("sl", "sl_hit", "trail", "trail_high"),
+                "target": ("target", "target_hit"), "buy": ("buy", "buy_hit"),
+                "all": tuple(p)}[kind if kind in ("sl", "trail", "target", "buy") else "all"]
+        for k in keys:
+            p.pop(k, None)
+        if not any(k in p for k in ("sl", "target", "buy")):
+            self.plans().pop(sym, None)
+        self.store.save()
+        await self.send(chat_id, f"Removed {'all levels' if kind == 'all' else self.LEVEL_NAMES.get(kind, kind)} "
+                                 f"for <b>{display_symbol(sym)}</b>.")
+
+    async def c_rearm(self, chat_id, args):
+        """'Keep watching' button: alert again next time it crosses."""
+        if len(args) < 2:
+            return
+        p = self.plans().get(normalize_symbol(args[1]))
+        if p:
+            p.pop(args[0] + "_hit", None)
+            self.store.save()
+        await self.send(chat_id, "👍 OK, I'll keep watching and tell you again if it crosses that level.")
+
+    async def c_plans(self, chat_id, args):
+        plans = self.plans()
+        if not plans:
+            return await self.send(chat_id, "<b>🛑 Stop losses, targets and buy-at prices</b>\nNone set yet.\n\n"
+                                            "Set one from any stock's buttons, or type:\n"
+                                            "<code>/stoploss INFY 1450</code> · <code>/target INFY 1800</code>\n"
+                                            "<code>/buyat TCS 3200</code> · <code>/trail INFY 5%</code> (follows the price up)")
+        lines = ["<b>🛑 Your stop losses, targets and buy-at prices</b>"]
+        rows = []
+        for sym, p in sorted(plans.items()):
+            q = self.engine.quotes.get(sym) or await self.engine.get(sym)
+            now = q.price if q else None
+            bits = []
+            for kind in ("buy", "sl", "target"):
+                if kind not in p:
+                    continue
+                label = self.LEVEL_NAMES["trail" if kind == "sl" and p.get("trail") else kind]
+                gap = f" ({(p[kind] / now - 1) * 100:+.0f}%)" if now else ""
+                hit = " ✅ reached" if p.get(kind + "_hit") else ""
+                trail = f" (trails {p['trail']:g}% below the high)" if kind == "sl" and p.get("trail") else ""
+                bits.append(f"{label} {rupees(p[kind])}{gap}{trail}{hit}")
+            lines.append(f"\n<b>{display_symbol(sym)}</b>" + (f" now {rupees(now)}" if now else "") + "\n    "
+                         + "\n    ".join(bits))
+            rows.append([(f"🗑 {display_symbol(sym)}"[:30], f"/clearlevel all {sym}")])
+        lines.append("\n<i>Alerts only: nothing is sold or bought automatically. Tap to remove a stock's levels.</i>")
+        await self.send(chat_id, "\n".join(lines), buttons=rows[:10] or None)
+
+    async def check_plans(self):
+        plans = self.store.data.get("plans") or {}
+        if not plans:
+            return
+        changed = False
+        for sym, p in list(plans.items()):
+            q = self.engine.quotes.get(sym)
+            if not q or not q.price:
+                continue
+            price = q.price
+            h = self.store.holdings.get(sym)
+            # trailing stop follows the highest price
+            if p.get("trail") and not p.get("sl_hit") and price > p.get("trail_high", 0):
+                p["trail_high"] = price
+                new_sl = round(price * (1 - p["trail"] / 100), 2)
+                if new_sl > p.get("sl", 0):
+                    p["sl"] = new_sl
+                    changed = True
+            msg, buttons = None, None
+            if "sl" in p and not p.get("sl_hit") and price <= p["sl"]:
+                p["sl_hit"] = time.time()
+                changed = True
+                name = "trailing stop" if p.get("trail") else "stop loss"
+                msg = (f"🛑 <b>{display_symbol(sym)} hit your {name}</b>\nNow {rupees(price)}, your {name} was "
+                       f"{rupees(p['sl'])}.")
+                if h:
+                    pl = (price - h["avg"]) * h["qty"]
+                    msg += (f"\nYou hold {h['qty']:g} (bought at {rupees(h['avg'])}). Selling now: "
+                            + (f"profit {rupees(pl)}" if pl >= 0 else f"loss {rupees(-pl)}")
+                            + f" ({(price / h['avg'] - 1) * 100:+.0f}%).")
+                msg += "\n👉 <b>Consider selling now</b>, as you planned."
+                buttons = [[("✅ I sold", f"/asksell {sym}"), ("💡 Advice", f"/advice {sym}")],
+                           [("🔁 Keep watching", f"/rearm sl {sym}"), ("🗑 Remove", f"/clearlevel sl {sym}")]]
+            elif "target" in p and not p.get("target_hit") and price >= p["target"]:
+                p["target_hit"] = time.time()
+                changed = True
+                msg = (f"🎯 <b>{display_symbol(sym)} reached your target</b>\nNow {rupees(price)}, target was "
+                       f"{rupees(p['target'])}.")
+                if h:
+                    pl = (price - h["avg"]) * h["qty"]
+                    msg += (f"\nYou hold {h['qty']:g} (bought at {rupees(h['avg'])}). Selling now: "
+                            + (f"profit {rupees(pl)}" if pl >= 0 else f"loss {rupees(-pl)}")
+                            + f" ({(price / h['avg'] - 1) * 100:+.0f}%).")
+                msg += "\n👉 <b>You can sell now</b>, or keep it and protect the profit with a trailing stop."
+                buttons = [[("✅ I sold", f"/asksell {sym}"), ("🪜 Trailing stop 5%", f"/trail {sym} 5%")],
+                           [("🔁 Keep watching", f"/rearm target {sym}"), ("💡 Advice", f"/advice {sym}")]]
+            elif "buy" in p and not p.get("buy_hit") and price <= p["buy"]:
+                p["buy_hit"] = time.time()
+                changed = True
+                msg = (f"🛒 <b>{display_symbol(sym)} is at your buy price</b>\nNow {rupees(price)}, you wanted "
+                       f"{rupees(p['buy'])}.\n👉 <b>You can buy now</b> if you still like it.")
+                buttons = [[("✅ I bought", f"/askbuy {sym}"), ("💡 Advice", f"/advice {sym}")],
+                           [("🔁 Keep watching", f"/rearm buy {sym}"), ("🗑 Remove", f"/clearlevel buy {sym}")]]
+            if msg:
+                await self.send(self.store.chat_id, msg + f"\n<i>{ist()}. Alert only, nothing was sold or bought.</i>",
+                                buttons=buttons)
+        if changed:
+            self.store.save()
+
+    async def c_asksell(self, chat_id, args):
+        if not args:
+            return
+        sym = normalize_symbol(args[0])
+        h = self.store.holdings.get(sym)
+        if not h:
+            return await self.send(chat_id, "You don't hold that stock. See /portfolio")
+        self.convo[chat_id] = {"step": "ask", "prefix": f"/sell {sym} "}
+        q = self.engine.quotes.get(sym)
+        now = rupees(q.price).lstrip("₹") if q else "1500"
+        await self.send(chat_id, f"How many <b>{display_symbol(sym)}</b> did you sell, and at what price? "
+                                 f"Like <code>{h['qty']:g} {now}</code>\nOr tap below to record all {h['qty']:g} at "
+                                 "today's price.", buttons=[("✅ All at today's price", f"/sell {sym}")])
+
+    async def c_askbuy(self, chat_id, args):
+        if not args:
+            return
+        sym = normalize_symbol(args[0])
+        self.convo[chat_id] = {"step": "ask", "prefix": f"/buy {sym} "}
+        q = self.engine.quotes.get(sym)
+        await self.send(chat_id, f"How many <b>{display_symbol(sym)}</b> did you buy, and at what price? "
+                                 f"Like <code>10 {rupees(q.price).lstrip('₹') if q else '1500'}</code>")
 
     # ---------- company events ----------
     async def c_events(self, chat_id, args):
@@ -1102,7 +1369,8 @@ class Bot:
         await self.send(chat_id, "👇 Menu", menu=True)
 
     async def c_more(self, chat_id, args):
-        rows = [[("🕒 Update times", "/updates"), ("⬆️ High alerts", "/highalert")],
+        rows = [[("🛑 Stop loss & targets", "/plans"), ("🔔 Price alerts", "/alerts")],
+                [("🕒 Update times", "/updates"), ("⬆️ High alerts", "/highalert")],
                 [("📈 Big-move alert", "/movealert"), ("💰 Profit & tax", "/pnl")],
                 [("🧾 Past sells", "/trades"), ("📋 Add a list", "/import")],
                 [("🏦 Link broker", "/connect"), ("🔄 Sync broker", "/sync")],
@@ -1164,6 +1432,8 @@ class Bot:
     def stock_buttons(self, sym: str) -> list:
         held = sym in self.store.holdings
         return [[("💡 Buy/hold/sell?", f"/advice {sym}"), ("📰 News", f"/news {sym}")],
+                [("🛑 Stop loss", f"/setlevel sl {sym}"), ("🎯 Target", f"/setlevel target {sym}")] if held else
+                [("🛒 Buy at price", f"/setlevel buy {sym}"), ("🛑 Stop loss", f"/setlevel sl {sym}")],
                 [("👁 Watch", f"/watch {sym}") if not held and sym not in self.store.watchlist else
                  ("📅 Events", f"/events {sym}"), ("🔔 Price alert", f"/askalert {sym}")]]
 
@@ -1225,7 +1495,8 @@ class Bot:
             text += "\n" + mft
         await self.send(chat_id, text,
                         buttons=[[("🔄 Refresh", "/portfolio"), ("💡 Advice", "/advice")],
-                                 [("📊 Growth", "/growth"), ("📅 Events", "/events")]] if self.store.holdings else None)
+                                 [("📊 Growth", "/growth"), ("📅 Events", "/events")],
+                                 [("🛑 Stop losses & targets", "/plans")]] if self.store.holdings else None)
 
     async def c_live(self, chat_id, args):
         """Edits one message every 2 s for 5 minutes (Telegram limits how fast bots can edit)."""
@@ -1315,6 +1586,14 @@ class Bot:
                          "Next time set it first with /buydate.")
         left = self.store.holdings.get(sym)
         lines.append(f"Still holding {left['qty']:g} @ {inr(left['avg'])}" if left else "Position closed.")
+        if not left and sym in (self.store.data.get("plans") or {}):
+            p = self.plans()[sym]
+            for k in ("sl", "sl_hit", "trail", "trail_high", "target", "target_hit"):
+                p.pop(k, None)
+            if "buy" not in p:
+                self.plans().pop(sym, None)
+            self.store.save()
+            lines.append("Its stop loss and target were removed.")
         lines.append("Tax so far this year: /pnl")
         await self.send(chat_id, "\n".join(lines))
 
@@ -1469,6 +1748,7 @@ class Bot:
                 with self.store.as_user(uid):
                     try:
                         await self.check_price_alerts()
+                        await self.check_plans()
                         await self.check_moves()
                         await self.check_highs(events)
                         if news_due:

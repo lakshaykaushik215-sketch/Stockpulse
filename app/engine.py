@@ -61,7 +61,7 @@ class PriceEngine:
         now = time.time()
         extra = {s for (who, s), t in self.extra.items() if who == str(uid) and now - t < 600}
         return set(u.get("holdings", {})) | set(u.get("watchlist", [])) | \
-            {a["symbol"] for a in u.get("alerts", [])} | extra
+            {a["symbol"] for a in u.get("alerts", [])} | set(u.get("plans", {})) | extra
 
     def symbols(self) -> list[str]:
         now = time.time()

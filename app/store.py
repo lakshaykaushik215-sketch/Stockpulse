@@ -273,7 +273,8 @@ class Store:
         """Symbols any user needs refreshed."""
         out: set[str] = set()
         for u in self.root["users"].values():
-            out |= set(u.get("holdings", {})) | set(u.get("watchlist", [])) | {a["symbol"] for a in u.get("alerts", [])}
+            out |= set(u.get("holdings", {})) | set(u.get("watchlist", [])) | {a["symbol"] for a in u.get("alerts", [])} \
+                | set(u.get("plans", {}))
         return out
 
 
