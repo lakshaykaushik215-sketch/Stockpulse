@@ -40,6 +40,7 @@ UPDATE_MODES = {"off": [], "open-close": ["09:20", "15:35"],
                         "13:15", "13:45", "14:15", "14:45", "15:35"]}
 
 HELP = """<b>StockPulse</b> — live Indian market tracker
+<i>Easiest: use the buttons at the bottom (send /menu if you don't see them). Tap ⚙️ More for everything else. The full list is below.</i>
 
 <b>Prices</b>
 /p RELIANCE — live quote (any NSE stock; add .BO for BSE)
@@ -105,12 +106,12 @@ You also get automatic alerts when a holding moves sharply, when a price alert h
 Your portfolio is private: other people using this bot can't see it."""
 
 
-MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["📈 Market", "📰 News"], ["🔍 Find stock", "➕ Add stock"],
-             ["👁 Watchlist", "💸 Sell now?"], ["📅 Events", "📉 Growth"], ["🔔 Alerts", "⚙️ More"]]
+MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["🔍 Find stock", "➕ Add stock"],
+             ["💸 Sell now?", "🛑 Stop loss"], ["📈 Market", "⚙️ More"]]
 MENU_ACTIONS = {"📊 Portfolio": "/portfolio", "💡 Advice": "/advice", "📈 Market": "/market", "📰 News": "/news",
                 "🔍 Find stock": "ask:find", "➕ Add stock": "ask:add", "📅 Events": "/events",
                 "📉 Growth": "/growth", "🔔 Alerts": "/alerts", "⚙️ More": "/more",
-                "👁 Watchlist": "/watchlist", "💸 Sell now?": "/sellnow"}
+                "👁 Watchlist": "/watchlist", "💸 Sell now?": "/sellnow", "🛑 Stop loss": "/plans"}
 ASK_PROMPTS = {
     "find": ("🔍 Type a stock name or symbol, like <code>Reliance</code> or <code>TCS</code>", "/p "),
     "add": ("➕ Send the stock, quantity and buy price, like <code>INFY 10 1500</code>.\n"
@@ -241,21 +242,10 @@ class Bot:
         self.store.on_change = self.schedule_backup
         await self.call("setMyCommands", commands=[
             {"command": c, "description": d} for c, d in [
-                ("p", "Live quote: /p RELIANCE"), ("live", "Auto-updating quote or portfolio"),
-                ("portfolio", "Holdings and P&L"), ("market", "Indices and movers"),
-                ("news", "News for your stocks"), ("buy", "Add holding: /buy INFY 10 1540"),
-                ("sell", "Record a sale"), ("sellnow", "Profit after charges and tax if sold now"),
-                ("mybroker", "Your broker, for charges"), ("taxsaver", "Save tax before 31 March"), ("sectors", "How spread out you are"),
-                ("sip", "Monthly SIP for a fund"), ("pnl", "Profit and tax this year"), ("trades", "Past sells"), ("import", "Add many stocks at once"),
-                ("menu", "Show the button menu"), ("plans", "Stop losses and targets"), ("stoploss", "Set a stop loss"),
-                ("target", "Set a target price"), ("events", "Results, dividends, splits"), ("growth", "Growth chart vs Nifty"),
-                ("mf", "Mutual funds"), ("advice", "Buy, hold or sell?"), ("why", "Reasoning behind a view"), ("aimodels", "AI model test results"), ("updates", "Automatic portfolio updates"), ("highs", "Day highs with exact times"),
-                ("highalert", "When to alert on new highs"), ("movealert", "Up/down alert size"), ("watch", "Add to watchlist"),
-                ("watchlist", "Show watchlist"), ("alert", "Price alert"),
-                ("alerts", "List alerts"), ("search", "Find a symbol"), ("web", "Open the live dashboard"),
-                ("connect", "Link Angel One, Zerodha, Upstox or Groww"), ("sync", "Update portfolio from your broker"),
-                ("login", "Zerodha daily login link"), ("invite", "Invite a friend (owner)"),
-                ("status", "Check the price feed"), ("help", "All commands")]])
+                ("menu", "Show the buttons"), ("portfolio", "My stocks and profit"),
+                ("advice", "Buy, hold or sell?"), ("p", "Price of a stock: /p RELIANCE"),
+                ("sellnow", "Real profit if I sell now"), ("plans", "Stop loss and targets"),
+                ("more", "Everything else"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
         asyncio.create_task(self.scheduler())
         asyncio.create_task(self.ai_warmup())
@@ -351,7 +341,7 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/sectors": self.c_sectors, "/sip": self.c_sip,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
@@ -1731,20 +1721,28 @@ class Bot:
         await self.send(chat_id, "👇 Menu", menu=True)
 
     async def c_more(self, chat_id, args):
-        rows = [[("🛑 Stop loss & targets", "/plans"), ("🔔 Price alerts", "/alerts")],
-                [("🕒 Update times", "/updates"), ("⬆️ High alerts", "/highalert")],
-                [("📈 Big-move alert", "/movealert"), ("💰 Profit & tax", "/pnl")],
-                [("💸 If I sell now", "/sellnow"), ("🏦 My broker's charges", "/mybroker")],
+        rows = [[("👁 Watchlist", "/watchlist"), ("📰 News", "/news")],
+                [("📅 Events", "/events"), ("📉 Growth chart", "/growth")],
+                [("🔔 Price alerts", "/alerts"), ("💰 Profit & tax", "/pnl")],
                 [("🧾 Tax saver", "/taxsaver"), ("🧩 Sectors", "/sectors")],
-                [("👁 Watchlist", "/watchlist"), ("🔁 SIP", "/sip")],
-                [("📜 Past sells", "/trades"), ("📋 Add a list", "/import")],
-                [("🏦 Link broker", "/connect"), ("🔄 Sync broker", "/sync")],
-                [("🤖 AI models", "/aimodels"), ("🏛 Mutual funds", "/mf")],
-                [("🖥 Dashboard", "/web"), ("⏫ Day highs", "/highs")],
-                [("✅ Status", "/status"), ("❓ All commands", "/help")]]
+                [("🏛 Mutual funds & SIP", "/mf"), ("🏦 My broker", "/brokermenu")],
+                [("⚙️ Settings", "/settings"), ("❓ All commands", "/help")]]
         if self.store.is_admin(chat_id):
             rows.append([("🎟 Invite a friend", "/invite"), ("👥 Users", "/users")])
         await self.send(chat_id, "<b>⚙️ More</b>", buttons=rows)
+
+    async def c_brokermenu(self, chat_id, args):
+        await self.send(chat_id, "<b>🏦 My broker</b>",
+                        buttons=[[("🔗 Link broker", "/connect"), ("🔄 Sync now", "/sync")],
+                                 [("💸 Charges: which app I use", "/mybroker"), ("📜 Past sells", "/trades")],
+                                 [("📋 Add a list of stocks", "/import"), ("⬅️ Back", "/more")]])
+
+    async def c_settings(self, chat_id, args):
+        await self.send(chat_id, "<b>⚙️ Settings</b>",
+                        buttons=[[("🕒 Update times", "/updates"), ("📈 Big-move alert", "/movealert")],
+                                 [("⬆️ High alerts", "/highalert"), ("⏫ Day highs", "/highs")],
+                                 [("🤖 AI models", "/aimodels"), ("🖥 Dashboard link", "/web")],
+                                 [("✅ Status", "/status"), ("⬅️ Back", "/more")]])
 
     async def c_askalert(self, chat_id, args):
         if not args:
