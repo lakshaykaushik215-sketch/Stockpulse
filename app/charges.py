@@ -155,3 +155,19 @@ async def take_home(store, sym: str, price: float, qty: float | None = None, bro
             "gross": round(gross, 2), "charges": ch, "tax": tx, "net": round(net, 2),
             "cash": round(value - ch["total"], 2), "st": round(g["st"], 2), "lt": round(g["lt"], 2),
             "unknown": round(g["unknown"], 2)}
+
+
+async def sell_check(store, sym: str, price: float, broker: str = "other", client=None) -> dict | None:
+    """Before suggesting a sell: would selling all now be a real profit after charges and tax?
+    Also the break-even price (where selling covers your cost and the charges)."""
+    r = await take_home(store, sym, price, None, broker, client)
+    if not r:
+        return None
+    qty = r["qty"]
+    be = r["cost"] / qty if qty else 0
+    for _ in range(3):                                   # charges depend on the price itself
+        ch = sell_charges(broker, qty * be, exchange_of(sym))["total"]
+        be = (r["cost"] + ch) / qty if qty else 0
+    return {"net": r["net"], "gross": r["gross"], "charges": r["charges"]["total"], "tax": r["tax"],
+            "cash": r["cash"], "qty": qty, "profitable": r["net"] > 0, "breakeven": round(be, 2),
+            "pct": round(r["net"] / r["cost"] * 100, 1) if r["cost"] else None}

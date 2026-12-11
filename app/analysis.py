@@ -157,6 +157,17 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
     parts["ai"] = ml.vote(ai)
     ai_lines = ml.explain(ai)
 
+    # 4b. Chart check: pull the facts from the chart first, so the advice (and Claude, if on) is grounded on them
+    from . import chartcheck
+    try:
+        days = await pool.daily(source, sym)
+    except Exception:  # noqa: BLE001
+        days = []
+    chart_pre = chartcheck.check(days, price, ai=ai) if days else None
+    if chart_pre:
+        formula["reasons"] = formula["reasons"] + [f"[chart] {f['text']} (source: {f['source']})"
+                                                   for f in chart_pre["facts"]]
+
     # 5. Claude
     claude = llm.cached(sym)
     if deep and claude is None and llm.enabled():
@@ -188,11 +199,20 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
     confidence = "high" if abs(score) >= 4 and agree >= 3 and against == 0 else \
         "medium" if abs(score) >= 2 and agree >= 2 else "low"
     outlook = price_outlook(price, closes, fund, ai, verdict, agree, against)
+    chart = chartcheck.check(days, price, verdict, outlook, ai) if chart_pre else None
+    if chart:
+        # when the chart disagrees with the advice, lower the confidence instead of hiding it
+        if chart["against"] >= 2 and confidence != "low":
+            confidence = "medium" if confidence == "high" else "low"
+        elif chart["against"] == 1 and confidence == "high":
+            confidence = "medium"
+        if chart.get("stop") and outlook is not None:
+            outlook["chart_stop"] = chart["stop"]
     return {"symbol": sym, "verdict": verdict, "score": round(score, 1), "confidence": confidence,
             "outlook": outlook,
             "parts": {k: round(v, 2) for k, v in parts.items()}, "reasons": reasons, "personal": personal,
             "formula": {"score": formula["score"], "verdict": formula["verdict"]},
-            "ai": ai, "ai_lines": ai_lines, "claude": claude, "claude_on": llm.enabled(),
+            "ai": ai, "ai_lines": ai_lines, "claude": claude, "claude_on": llm.enabled(), "chart": chart,
             "why": why_lines(parts, score, verdict, ai, claude),
             "headlines": sorted(scored, key=lambda s: -abs(s["tone"]))[:4], "rsi": rsi}
 

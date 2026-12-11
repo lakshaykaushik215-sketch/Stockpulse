@@ -90,7 +90,8 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 <b>Buy / hold / sell</b>
 /advice TCS — should I buy, hold or sell? Plus the likely high and low
 /why TCS — the full reasoning behind it (technical details)
-/advice — quick view on every stock you hold
+/advice — quick view on every stock you hold (a sell is only suggested when it's a real profit after charges and tax)
+/adviceupdates — on/off: messages at 10:30, 12:30 and 2:30 when the advice on a stock you hold changes
 /aimodels — how the AI team (RNN, LSTM and GRU together) did in testing
 /picks — today's buy ideas (strong for the last 5 days, checked by the AI team) and your weak stocks. Sent every trading day at 8:45 AM; <code>/picks off</code> to stop
 You also get a morning brief at 8:50 AM on trading days (yesterday's result, today's events, stop losses that are close, SIPs, news), and a message if the view on a stock you hold changes.
@@ -346,7 +347,7 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/report": self.c_journey,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/adviceupdates": self.c_adviceupdates, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -726,19 +727,59 @@ class Bot:
     DISCLAIMER = ("<i>Combines analyst ratings, price trend, news and AI price models. "
                   "Not financial advice: check with your own research or adviser before trading.</i>")
 
-    def simple_text(self, a: dict, q) -> str:
+    async def sell_check(self, sym, price):
+        from . import charges
+        try:
+            return await charges.sell_check(self.store, sym, price, self.my_broker(), self._broker_client())
+        except Exception:  # noqa: BLE001
+            log.exception("sell check %s", sym)
+            return None
+
+    def holder_action(self, a: dict, chk: dict | None, price: float) -> tuple[str, str]:
+        """(label, what to do) for a stock you hold. A sell is only suggested when it makes a real
+        profit after charges and tax; otherwise the advice is to protect it with a stop loss."""
+        v = a["verdict"]
+        o = a.get("outlook") or {}
+        if not chk:
+            todo = {"BUY": "Keep holding. Fine to add more on dips.", "HOLD": "Keep holding.",
+                    "SELL": "Signals are weak. Check your profit with /sellnow before selling."}[v]
+            return self.VERDICT_ICON[v], todo
+        net, be = chk["net"], chk["breakeven"]
+        if v == "SELL" and chk["profitable"]:
+            return ("🔴 SELL (in profit)", f"Book the profit: selling all {chk['qty']:g} now gives you about "
+                    f"{rupees(net)} real profit after {rupees(chk['charges'])} charges and {rupees(chk['tax'])} tax.")
+        if v == "SELL":
+            stop = o["watch"][0] if o.get("watch") and o["watch"][0] < price else price * 0.95
+            stop = max(stop, price * 0.92)
+            cs = (a.get("chart") or {}).get("stop")
+            if cs and price * 0.9 <= cs < price:
+                stop = cs                                   # just under real support on the chart
+            return ("🟠 WEAK, BUT DON'T SELL AT A LOSS",
+                    f"Signals are weak, but selling now would be a loss of {rupees(-net)} after charges and tax. "
+                    f"Don't rush: set a stop loss near {rupees(stop)} to limit the damage, and the break-even "
+                    f"price is {rupees(be)}.")
+        if v == "BUY":
+            return (self.VERDICT_ICON[v], "Keep holding. Fine to add more on dips."
+                    + (f" You're {rupees(net)} in real profit now." if chk["profitable"] else
+                       f" Break-even after charges: {rupees(be)}."))
+        return (self.VERDICT_ICON[v], "Keep holding."
+                + (f" Real profit if sold now: {rupees(net)}." if chk["profitable"] else
+                   f" Not in profit yet after charges: break-even {rupees(be)}."))
+
+    def simple_text(self, a: dict, q, chk: dict | None = None) -> str:
         """The short answer: buy / hold / sell, what to do, and the likely range."""
         o = a.get("outlook") or {}
         sym = display_symbol(a["symbol"])
         h = self.store.holdings.get(a["symbol"])
         v = a["verdict"]
-        lines = [f"<b>{self.VERDICT_ICON[v]} · {html.escape(sym)} {rupees(q.price)}</b>"]
+        label = self.VERDICT_ICON[v]
+        if h:
+            label, todo = self.holder_action(a, chk, q.price)
+        lines = [f"<b>{label} · {html.escape(sym)} {rupees(q.price)}</b>"]
         if o.get("line"):
             lines.append(o["line"])
         if h:
             gain = round((q.price / h["avg"] - 1) * 100) if h.get("avg") else 0
-            todo = {"BUY": "Keep holding. Fine to add more on dips.", "HOLD": "Keep holding.",
-                    "SELL": "Think about booking profit." if gain > 0 else "Think about cutting the loss."}[v]
             lines.append(f"👤 You hold {h['qty']:g} at {rupees(h['avg'])}, "
                          + (f"up {gain}%" if gain > 0 else f"down {abs(gain)}%" if gain < 0 else "flat")
                          + f".\n👉 <b>{todo}</b>")
@@ -770,6 +811,10 @@ class Bot:
                          f"So far it was {ml.track_text(a['symbol'])}")
         elif ai.get("ok"):
             lines.append("🤖 AI models: no reliable pattern for this stock, so they're left out")
+        if a.get("chart"):
+            from . import chartcheck
+            lines.append("")
+            lines += [html.escape(x, quote=False) for x in chartcheck.short_lines(a["chart"])]
         lines.append("\n<i>Not financial advice. Ranges are where the price usually stays, not a promise.</i>")
         return "\n".join(lines)
 
@@ -794,6 +839,14 @@ class Bot:
         from . import ml
         lines.append("• Live track record: the best model's call each day is checked 5 trading days later. "
                      f"On this stock it was {ml.track_text(a['symbol'])}")
+        ch = a.get("chart")
+        if ch:
+            lines.append(f"\n<b>📚 Chart check</b> (read from the price chart up to {ch['as_of']}, "
+                         "each fact with where it came from)")
+            for f in ch["facts"]:
+                lines.append(f"• {html.escape(f['text'], quote=False)} <i>({html.escape(f['source'], quote=False)})</i>")
+            for x in ch["checks"]:
+                lines.append(("✅ " if x["ok"] else "⚠️ ") + html.escape(x["text"], quote=False))
         lines.append("\n<b>📊 The data</b>")
         lines += ["• " + html.escape(r, quote=False) for r in a["reasons"]] or ["• Not enough data yet"]
         if a["headlines"]:
@@ -812,7 +865,7 @@ class Bot:
                 return
             from . import llm, ml
             slow = ml.cached(sym) is None
-            note = await self.send(chat_id, "🔎 Checking analysts, trend, news, AI models"
+            note = await self.send(chat_id, "🔎 Checking analysts, trend, news, AI models, the chart"
                                             + (" and Claude" if llm.enabled() else "")
                                             + f" for {display_symbol(sym)}…"
                                             + ("\n(The AI models train on this stock's price history first, "
@@ -825,7 +878,10 @@ class Bot:
                 rows.append([("🛑 Set stop loss", f"/setlevel sl {sym}"), ("🎯 Set target", f"/setlevel target {sym}")])
             else:
                 rows.append([("🛒 Alert me to buy at…", f"/setlevel buy {sym}")])
-            return await self.send(chat_id, self.simple_text(a, q), buttons=rows)
+            chk = await self.sell_check(sym, q.price) if sym in self.store.holdings else None
+            if chk and a["verdict"] == "SELL" and chk["profitable"]:
+                rows.insert(1, [("✅ I sold", f"/asksell {sym}"), ("💸 Full breakdown", f"/sellnow {sym}")])
+            return await self.send(chat_id, self.simple_text(a, q, chk), buttons=rows)
         if not self.store.holdings:
             return await self.send(chat_id, "Send <code>/advice TCS</code> for any stock, or add your holdings "
                                             "(/import) to get a view on all of them.")
@@ -1712,6 +1768,69 @@ class Bot:
             await self.save_ai_log()
             await asyncio.sleep(1800)
 
+    # ---------- advice updates during the day ----------
+    ADVICE_SLOTS = ("10:30", "12:30", "14:30")
+
+    @staticmethod
+    def _chart_note(a: dict) -> str:
+        ch = a.get("chart")
+        if not ch or not ch.get("checks"):
+            return ""
+        x = next((c for c in ch["checks"] if not c["ok"]), ch["checks"][0])
+        return "\n📚 " + ("✅ " if x["ok"] else "⚠️ ") + html.escape(x["text"], quote=False)
+
+    async def advice_updates(self, sent: set):
+        """Three times a trading day: re-check every stock you hold and tell you when the advice changes
+        (a sell is only suggested when it's a real profit after charges and tax)."""
+        now = datetime.now(IST)
+        if now.weekday() >= 5 or not self.store.holdings or self.store.settings.get("advice_updates", "on") == "off":
+            return
+        slot = next((sl for sl in self.ADVICE_SLOTS
+                     if 0 <= (now - now.replace(hour=int(sl[:2]), minute=int(sl[3:]), second=0, microsecond=0)).total_seconds() < 600),
+                    None)
+        key = f"{self.store.uid} {now:%Y-%m-%d} advice {slot}"
+        if not slot or key in sent:
+            return
+        sent.add(key)
+        if not self.market_traded_today():
+            return
+        state = self.store.data.setdefault("advice_state", {})
+        msgs, btns = [], []
+        for sym in list(self.store.holdings):
+            q = await self.engine.get(sym)
+            if not q:
+                continue
+            try:
+                a = await analyse(self.engine.source, q, self.store.holdings.get(sym))
+            except Exception:  # noqa: BLE001
+                continue
+            chk = await self.sell_check(sym, q.price)
+            label, todo = self.holder_action(a, chk, q.price)
+            before = state.get(sym)
+            state[sym] = label
+            if before and before != label:
+                why = [w for w in a.get("why", [])[:-1] if not w.endswith(": 0")][:3]
+                msgs.append(f"<b>{display_symbol(sym)}</b> {rupees(q.price)}: {html.escape(before)} → <b>{html.escape(label)}</b>\n"
+                            f"👉 {html.escape(todo)}" + ("\n<i>" + html.escape("; ".join(why)) + "</i>" if why else "")
+                            + self._chart_note(a))
+                row = [(f"💡 {display_symbol(sym)}"[:20], f"/advice {sym}")]
+                row.append(("✅ I sold", f"/asksell {sym}") if "SELL" in label else ("🛑 Stop loss", f"/setlevel sl {sym}"))
+                btns.append(row)
+        self.store.save()
+        if msgs:
+            await self.send(self.store.chat_id, "<b>🔔 Advice update</b>\n\n" + "\n\n".join(msgs)
+                            + "\n\n<i>Sell is only suggested when you'd make a real profit after charges and tax. "
+                              "Turn these off with /adviceupdates off</i>", buttons=btns[:8] or None)
+
+    async def c_adviceupdates(self, chat_id, args):
+        if args and args[0].lower() in ("on", "off"):
+            self.store.settings["advice_updates"] = args[0].lower()
+            self.store.save()
+        st = self.store.settings.get("advice_updates", "on")
+        await self.send(chat_id, f"🔔 Advice updates are <b>{st}</b>. When on, I re-check your stocks at "
+                                 "10:30 AM, 12:30 PM and 2:30 PM and message you only if the advice changes.\n"
+                                 "<code>/adviceupdates on</code> · <code>/adviceupdates off</code>")
+
     # ---------- morning picks ----------
     def _picks_log(self) -> dict:
         owners = self.owners()
@@ -1725,6 +1844,21 @@ class Bot:
         for u in self.store.root["users"].values():
             out |= set(u.get("holdings", {})) | set(u.get("watchlist", []))
         return sorted(x for x in out if not x.startswith("^"))
+
+    @staticmethod
+    def _pick_chart_line(w: dict, p: dict) -> str:
+        cc = w.get("chart")
+        if not cc:
+            return ""
+        bits = [f"{cc['trend']} trend"]
+        if cc.get("resistance"):
+            room = (cc["resistance"] / w["price"] - 1) * 100
+            bits.append(f"resistance {rupees(cc['resistance'])} ({room:+.1f}%)"
+                        + (", little room" if room < 3 else "")
+                        + (", before the top of the range" if cc["resistance"] < p["hi"] else ""))
+        if cc.get("support"):
+            bits.append(f"support {rupees(cc['support'])}")
+        return "\n    📚 Chart: " + ", ".join(bits)
 
     async def picks_text(self, uid=None) -> tuple[str, list]:
         from . import picks
@@ -1750,7 +1884,8 @@ class Bot:
                              f"({w['up_days']} of 5 days up)"
                              + (f" · on the list {streak + 1} days" if streak else " · new today")
                              + f"\n    Next week likely {rupees(p['lo'])} to {rupees(p['hi'])} · stop loss {rupees(p['stop'])}"
-                             + ai_txt)
+                             + ai_txt
+                             + self._pick_chart_line(w, p))
                 btns.append([(f"💡 {display_symbol(sym)}"[:20], f"/advice {sym}"), ("🛒 Buy at…", f"/setlevel buy {sym}"),
                              ("👁 Watch", f"/watch {sym}")])
         else:
@@ -1764,10 +1899,17 @@ class Bot:
                     lq = self.engine.quotes.get(w["symbol"])
                     now_p = lq.price if lq else w["price"]
                     gain = (now_p / h["avg"] - 1) * 100 if h.get("avg") else 0
+                    chk = await self.sell_check(w["symbol"], now_p)
+                    if chk and chk["profitable"]:
+                        todo = (f"👉 You're in profit: selling now books about {rupees(chk['net'])} after charges and tax. "
+                                f"Or keep it with a stop loss near {rupees(now_p * 0.97)}")
+                    elif chk:
+                        todo = (f"👉 Selling now would be a loss of {rupees(-chk['net'])} after charges, so don't rush. "
+                                f"Set a stop loss near {rupees(now_p * 0.95)}; break-even is {rupees(chk['breakeven'])}")
+                    else:
+                        todo = f"👉 Set a stop loss near {rupees(now_p * 0.97)}"
                     lines.append(f"• <b>{display_symbol(w['symbol'])}</b> {w['r5'] * 100:+.1f}% in 5 days, "
-                                 f"{w['down_days']} of 5 days down · you're {gain:+.0f}%"
-                                 + "\n    👉 Think about selling, or set a stop loss near "
-                                 + rupees(now_p * 0.97))
+                                 f"{w['down_days']} of 5 days down · you're {gain:+.0f}%\n    " + todo)
                     btns.append([(f"🛑 Stop loss {display_symbol(w['symbol'])}"[:28], f"/setlevel sl {w['symbol']}"),
                                  ("💸 Sell now?", f"/sellnow {w['symbol']}")])
         res = await picks.results(self.engine.source, log_, picks._today())
@@ -1835,18 +1977,23 @@ class Bot:
         order = {"SELL": 0, "BUY": 1, "HOLD": 2}
         results.sort(key=lambda a: (order[a["verdict"]], -abs(a["score"])))
         lines = [f"<b>{title}</b>"]
+        changes = []
+        last = self.store.data.setdefault("last_verdicts", {})
         for a in results:
             q = self.engine.quotes.get(a["symbol"])
             o = a.get("outlook") or {}
             rng = f" · next week {rupees(o['week'][0])} to {rupees(o['week'][1])}" if o.get("week") else ""
-            lines.append(f"{self.VERDICT_ICON[a['verdict']]} <b>{display_symbol(a['symbol'])}</b>"
-                         + (f" {rupees(q.price)}" if q else "") + rng)
-        changes = []
-        last = self.store.data.setdefault("last_verdicts", {})
-        for a in results:
-            if last.get(a["symbol"]) and last[a["symbol"]] != a["verdict"]:
-                changes.append(f"{display_symbol(a['symbol'])}: {last[a['symbol']]} → {a['verdict']}")
-            last[a["symbol"]] = a["verdict"]
+            chk = await self.sell_check(a["symbol"], q.price) if q else None
+            label, _ = self.holder_action(a, chk, q.price if q else 0)
+            money = ""
+            if chk:
+                money = (f"\n    real profit if sold now {rupees(chk['net'])}" if chk["profitable"]
+                         else f"\n    not in profit after charges, break-even {rupees(chk['breakeven'])}")
+            lines.append(f"{label} <b>{display_symbol(a['symbol'])}</b>" + (f" {rupees(q.price)}" if q else "") + rng + money)
+            act = label.split(" ", 1)[1] if " " in label else label
+            if last.get(a["symbol"]) and last[a["symbol"]] != act:
+                changes.append(f"{display_symbol(a['symbol'])}: {last[a['symbol']]} → {act}")
+            last[a["symbol"]] = act
         self.store.save()
         if changes:
             lines.append("\n<b>Changed since last check:</b> " + ", ".join(changes))
@@ -2059,6 +2206,7 @@ class Bot:
                         await self.growth_snapshot(sent)
                         await self.sip_jobs(sent)
                         await self.picks_job(sent)
+                        await self.advice_updates(sent)
                         await self._schedule_user(sent)
                     except Exception:  # noqa: BLE001
                         log.exception("scheduler error")
@@ -2142,7 +2290,7 @@ class Bot:
     async def c_settings(self, chat_id, args):
         await self.send(chat_id, "<b>⚙️ Settings</b>",
                         buttons=[[("🕒 Update times", "/updates"), ("📈 Big-move alert", "/movealert")],
-                                 [("⬆️ High alerts", "/highalert"), ("⏫ Day highs", "/highs")],
+                                 [("⬆️ High alerts", "/highalert"), ("🔔 Advice updates", "/adviceupdates")],
                                  [("🤖 AI models", "/aimodels"), ("🖥 Dashboard link", "/web")],
                                  [("✅ Status", "/status"), ("⬅️ Back", "/more")]])
 

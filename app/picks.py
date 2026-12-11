@@ -14,7 +14,7 @@ import logging
 import math
 from datetime import datetime
 
-from . import ml, pool
+from . import chartcheck, ml, pool
 
 log = logging.getLogger(__name__)
 
@@ -100,6 +100,13 @@ async def compute(source, extra: list[str] = ()) -> dict:
                 + 0.3 * min(2.0, w["vol_ratio"] - 1)
             if ai and ai["weight"] > 0:
                 score += (ai["rank"] - 50) / 25 * ai["weight"]
+            # chart check: a resistance just overhead leaves little room, so it counts against the pick
+            cc = chartcheck.check(days, w["price"], "BUY", None, ai)
+            w["chart"] = cc
+            if cc and cc.get("resistance"):
+                room = cc["resistance"] / w["price"] - 1
+                if room < 0.03:
+                    score -= 1.0
             w["score"] = score
             cands.append(w)
     cands.sort(key=lambda w: -w["score"])
@@ -135,6 +142,9 @@ def plan(w: dict) -> dict:
     """Buy plan for one pick: stop loss, likely range next week."""
     p, s5 = w["price"], w["sd"] * math.sqrt(5)
     stop = w["low5"] * 0.99 if w["low5"] >= p * 0.94 else p * 0.95
+    cs = (w.get("chart") or {}).get("stop")
+    if cs and p * 0.92 <= cs < p:
+        stop = max(stop, cs)                     # just under real support on the chart
     return {"stop": stop, "lo": p * math.exp(-s5), "hi": p * math.exp(s5)}
 
 

@@ -141,7 +141,24 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         if not q:
             raise HTTPException(404, "Symbol not found")
         a = await analyse(engine.source, q, store.holdings.get(sym), deep=True)
-        return {k: v for k, v in a.items() if k != "rsi"}
+        out = {k: v for k, v in a.items() if k != "rsi"}
+        if sym in store.holdings:
+            from . import charges
+            pool_ = getattr(engine, "brokers", None)
+            b = store.settings.get("broker") or ((pool_.creds_for(store.uid) or {}).get("broker") if pool_ else None)
+            chk = await charges.sell_check(store, sym, q.price, charges.broker_key(b))
+            if chk:
+                out["sell_check"] = chk
+                if a["verdict"] == "SELL" and not chk["profitable"]:
+                    out["verdict"] = "HOLD"
+                    out["personal"] = (f"Signals are weak, but selling now would be a loss of ₹{-chk['net']:,.0f} after charges "
+                                       f"and tax. Don't rush: set a stop loss, and the break-even price is ₹{chk['breakeven']:,.0f}.")
+                elif a["verdict"] == "SELL":
+                    out["personal"] = f"Book the profit: selling now gives about ₹{chk['net']:,.0f} real profit after charges and tax."
+                else:
+                    out["personal"] = ((a.get("personal") or "") + (f" Real profit if sold now: ₹{chk['net']:,.0f}." if chk["profitable"]
+                                       else f" Break-even after charges: ₹{chk['breakeven']:,.0f}.")).strip()
+        return out
 
     @app.get("/api/news")
     async def api_news(symbol: str | None = None):

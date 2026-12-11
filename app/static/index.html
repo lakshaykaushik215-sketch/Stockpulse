@@ -465,6 +465,7 @@ function adviceHtml(sym) {
   const o = a.outlook || {};
   const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
   const ai = a.ai || {};
+  const ch = a.chart;
   const lean = ai.team && ai.call_prob != null ? (ai.call_prob - (ai.up_rate || 0.5) >= 0.02 ? "leaning up" : ai.call_prob - (ai.up_rate || 0.5) <= -0.02 ? "leaning down" : "no clear direction") : "";
   const aiLine = ai.team && ai.call_prob != null
     ? `AI team (RNN, LSTM, GRU): ${lean} for the next 5 days, ${Math.round(ai.call_prob * 100)}% chance higher (${ai.weight >= 0.99 ? "counts fully" : ai.weight > 0 ? "counts a little" : "for information only"})`
@@ -480,6 +481,8 @@ function adviceHtml(sym) {
       ${o.watch ? `<li>Careful below ${r(o.watch[0])} (${o.watch[1]}%): under this the trend is getting weak</li>` : ""}
       ${aiLine ? `<li>${aiLine}</li>` : ""}
     </ul>
+    ${ch ? `<div style="margin-top:8px"><b>📚 Chart check</b> <span class="muted">(${esc(ch.trend)} trend${ch.support ? `, support ${r(ch.support)}` : ""}${ch.resistance ? `, resistance ${r(ch.resistance)}` : ""})</span></div>
+    <ul>${ch.checks.map((x) => `<li>${x.ok ? "✅" : "⚠️"} ${esc(x.text)}</li>`).join("")}</ul>` : ""}
     <details style="margin-top:8px"><summary style="cursor:pointer"><b>Why? Show the reasoning</b></summary>`;
   return simple + `
     <ul>${(a.why || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
@@ -489,6 +492,8 @@ function adviceHtml(sym) {
       ${(c.risks || []).length ? `<div class="muted">Risks: ${esc(c.risks.join("; "))}</div>` : ""}` : ""}
     <div style="margin-top:10px"><b>AI price models</b></div>
     <ul>${(a.ai_lines || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+    ${ch ? `<div style="margin-top:10px"><b>Chart facts</b> <span class="muted">(price chart up to ${esc(ch.as_of)}, with sources)</span></div>
+    <ul>${ch.facts.map((f) => `<li>${esc(f.text)} <span class="muted">(${esc(f.source)})</span></li>`).join("")}</ul>` : ""}
     <div style="margin-top:10px"><b>The data</b></div>
     <ul>${a.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
     ${a.headlines.length ? `<ul>${a.headlines.map((h) => `<li>${h.tone > 0 ? "➕" : h.tone < 0 ? "➖" : "▫️"} <a href="${esc(h.link)}" target="_blank" rel="noopener">${esc(h.title)}</a></li>`).join("")}</ul>` : ""}

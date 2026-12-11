@@ -34,6 +34,8 @@ Rules:
 - Base the view only on the data given. Do not invent figures, events or news.
 - Weigh news by what it means for the business (results, orders, regulation, management,
   sector moves), not by tone alone. Say when headlines are old, minor or just noise.
+- Lines marked [chart] are facts read from the stock's own price chart, with their source.
+  Do not contradict them; when a target or range runs into a [chart] resistance, say so.
 - Treat the AI model result as one weak input. If it was not trusted, ignore its direction.
 - When the evidence is mixed or thin, say HOLD with low confidence rather than guessing.
 - Write for a non-expert in plain English: summary in 1-2 sentences, 3-5 short reasons,
