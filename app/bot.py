@@ -13,7 +13,7 @@ from . import config
 from .config import display_symbol, normalize_symbol
 from .engine import PriceEngine
 from .analysis import analyse
-from .importer import parse_file, parse_text
+from .importer import parse_file_report, parse_text
 from . import tax, levels
 from .news import ago, news_for
 from .store import Store, portfolio_summary
@@ -69,6 +69,7 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /events — results dates, dividends, bonus issues and splits for your stocks
 /growth — chart of your portfolio vs the Nifty 50
 /import — add many stocks at once (paste a list or send your broker's holdings file)
+/lastimport — how your last file or list was read: sheets, columns, each row and what was skipped
 /portfolio — holdings, P&amp;L and today's change
 /live portfolio — portfolio that keeps updating
 
@@ -341,7 +342,7 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
@@ -396,8 +397,11 @@ class Bot:
                 return hits[0]["symbol"]
         return None
 
-    async def _do_import(self, chat_id, rows, bad, replace_all):
+    async def _do_import(self, chat_id, rows, bad, replace_all, report=None):
+        report = report or {"file": "pasted list", "used": [], "skipped": [f"{b} (couldn't read)" for b in bad]}
         if not rows:
+            self.store.data["last_import"] = {"ts": time.time(), "report": report, "matched": [], "missing": list(bad)}
+            self.store.save()
             return await self.send(chat_id, ("I couldn't read any stocks from that.\n\n" if bad else "") + self.IMPORT_HELP)
         note = await self.send(chat_id, f"⏳ Importing {len(rows)} stocks…")
         sem = asyncio.Semaphore(4)
@@ -425,6 +429,12 @@ class Bot:
             items[sym] = (r["qty"], avg, r.get("date"))
         if items:
             self.store.set_holdings(items, replace_all=replace_all)
+        self.store.data["last_import"] = {
+            "ts": time.time(), "report": report, "replace": replace_all,
+            "matched": [[r["line"][:60], sym, r["qty"], r["avg"], r.get("date")] for r, sym in zip(rows, syms) if sym][:80],
+            "final": {s_: [q, round(a, 2), d] for s_, (q, a, d) in list(items.items())[:80]},
+            "missing": [str(m)[:60] for m in missing][:40]}
+        self.store.save()
         lines = [f"✅ Imported {len(items)} stock{'s' if len(items) != 1 else ''}"
                  + (" (replaced your old list)" if replace_all and items else "")]
         lines += [f"• {display_symbol(sym)}: {q:g} @ {inr(a)}" + (f" (bought {d})" if d else "")
@@ -437,10 +447,47 @@ class Bot:
         if any(not d for (_, _, d) in items.values()):
             lines.append("\nℹ️ For tax (short vs long term) I need buy dates. Add a date to each line "
                          "(e.g. <code>INFY 5 1500 2024-03-15</code>) or set it later with <code>/buydate INFY 2024-03-15</code>.")
-        lines.append("\nSee everything with /portfolio")
+        lines.append("\nSee everything with /portfolio · how the file was read: /lastimport")
         if note:
             await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
         await self.send(chat_id, "\n".join(lines))
+
+    async def c_lastimport(self, chat_id, args):
+        li = self.store.data.get("last_import")
+        if not li:
+            return await self.send(chat_id, "No import saved yet. Send your holdings Excel or CSV file here "
+                                            "(or paste a list) and then use /lastimport to see how I read it.")
+        rep = li.get("report") or {}
+        lines = [f"<b>📋 Last import</b>: {html.escape(str(rep.get('file', '')))} · {ist(li['ts'], '%d %b %Y, %I:%M %p')}"]
+        if rep.get("error"):
+            lines.append(f"❌ Couldn't open the file: {html.escape(rep['error'])}")
+            return await self.send(chat_id, "\n".join(lines))
+        if rep.get("sheets"):
+            lines.append("Sheets in the file: " + html.escape(", ".join(rep["sheets"])))
+        for u in rep.get("used", []):
+            cols = [f"{k.replace('_', ' ')} = “{html.escape(str(u[k]))}”" for k in ("symbol", "quantity", "avg_price", "isin", "buy_date") if u.get(k)]
+            missing_cols = [k.replace("_", " ") for k in ("avg_price", "buy_date") if not u.get(k)]
+            lines.append(f"\n<b>Sheet {html.escape(str(u['sheet']))}</b>" + (f", headings on row {u['header_row']}" if u.get("header_row") else "")
+                         + f": read {u['rows']} rows\n    Columns used: " + "; ".join(cols)
+                         + (f"\n    Not found: {', '.join(missing_cols)}" + (" (used today's price as the buy price)" if "avg price" in missing_cols else "")
+                            if missing_cols else ""))
+        m = li.get("matched") or []
+        if m:
+            lines.append("\n<b>How each row was matched</b>")
+            for line, sym, q, a, d in m[:40]:
+                lines.append(f"• {html.escape(line)} → <b>{display_symbol(sym)}</b> {q:g}" + (f" @ {rupees(a)}" if a else " @ today's price")
+                             + (f", bought {d}" if d else ""))
+            if len(m) > 40:
+                lines.append(f"…and {len(m) - 40} more")
+        if li.get("missing"):
+            lines.append("\n<b>⚠️ Not imported</b>")
+            lines += [f"• {html.escape(x)}" for x in li["missing"][:20]]
+        for sk in (rep.get("skipped") or [])[:10]:
+            if sk not in (li.get("missing") or []):
+                lines.append(f"  ↳ {html.escape(sk)}")
+        if li.get("replace"):
+            lines.append("\nThis import replaced your whole old list.")
+        await self.send(chat_id, "\n".join(lines)[:4000])
 
     async def c_import(self, chat_id, args, text: str = ""):
         replace_all = bool(re.match(r"(?i)\s*replace\b", text or ""))
@@ -462,11 +509,14 @@ class Bot:
             return await self.send(chat_id, "Couldn't download that file from Telegram, please try again.")
         try:
             r = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
-            rows, bad = parse_file(r.content, name)
+            rows, bad, report = parse_file_report(r.content, name)
         except Exception as e:  # noqa: BLE001
             log.exception("import file failed")
+            self.store.data["last_import"] = {"ts": time.time(), "report": {"file": name, "error": str(e)[:200]}}
+            self.store.save()
             return await self.send(chat_id, f"Couldn't read that file ({html.escape(str(e))}). Try saving it as CSV.")
-        await self._do_import(chat_id, rows, bad, replace_all="replace" in (caption or "").lower())
+        log.info("import %s: %s", name, json.dumps({k: v for k, v in report.items() if k != "skipped"}, default=str))
+        await self._do_import(chat_id, rows, bad, replace_all="replace" in (caption or "").lower(), report=report)
 
     async def c_clear(self, chat_id, args):
         if not args or args[0].lower() != "yes":
@@ -1735,7 +1785,8 @@ class Bot:
         await self.send(chat_id, "<b>🏦 My broker</b>",
                         buttons=[[("🔗 Link broker", "/connect"), ("🔄 Sync now", "/sync")],
                                  [("💸 Charges: which app I use", "/mybroker"), ("📜 Past sells", "/trades")],
-                                 [("📋 Add a list of stocks", "/import"), ("⬅️ Back", "/more")]])
+                                 [("📋 Add a list of stocks", "/import"), ("🔎 Last import", "/lastimport")],
+                                 [("⬅️ Back", "/more")]])
 
     async def c_settings(self, chat_id, args):
         await self.send(chat_id, "<b>⚙️ Settings</b>",
