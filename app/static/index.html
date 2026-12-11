@@ -72,6 +72,9 @@
   .empty { color: var(--muted); padding: 18px 4px; text-align: center; }
 
   form.add { display: flex; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+  .jgrid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+  .jk { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; min-width: 0; }
+  @media (max-width: 700px) { .jgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   form.add select { padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); }
   form.add input { flex: 1; min-width: 90px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); }
   button.btn { padding: 8px 14px; border: 0; border-radius: 8px; background: var(--accent); color: white; font-weight: 600; cursor: pointer; }
@@ -176,6 +179,21 @@
         <input name="price" type="number" step="any" min="0" placeholder="Buy price (optional)">
         <button class="btn">Add</button>
       </form>
+    </section>
+
+    <section class="card" id="journey-card">
+      <h2>Your journey <small><a href="/report" target="_blank" rel="noopener">Full report ↗</a></small></h2>
+      <div id="journey"><div class="empty">Loading…</div></div>
+    </section>
+
+    <section class="card">
+      <h2>Stocks you sold <small id="sold-count"></small></h2>
+      <div class="scroll-x">
+      <table>
+        <thead><tr><th>Stock</th><th class="hide-xs">Qty</th><th class="hide-sm">Bought</th><th>Sold</th><th>Profit</th><th class="hide-sm">Days</th><th class="hide-xs">Since sold</th></tr></thead>
+        <tbody id="sold"></tbody>
+      </table>
+      </div>
     </section>
 
     <section class="card" id="plans-card">
@@ -387,6 +405,35 @@ function renderDetail() {
     <div class="advice" id="advice">${adviceHtml(selected)}</div>`;
 }
 
+// ---------------- journey (sold stocks + whole history) ----------------
+async function loadJourney() {
+  let j;
+  try { j = await api("/api/journey"); } catch { $("journey").innerHTML = `<div class="empty">Couldn't load your history.</div>`; return; }
+  if (!j || !j.totals) { $("journey").innerHTML = `<div class="empty">Send your broker's Excel to the Telegram bot to see your whole history here.</div>`; $("sold").innerHTML = ""; return; }
+  const t = j.totals, R = (x, sg) => x == null ? "—" : (sg ? (x >= 0 ? "+" : "-") : (x < 0 ? "-" : "")) + "₹" + Number(Math.abs(x)).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+  const P = (x) => x == null ? "—" : (x >= 0 ? "+" : "") + x.toFixed(1) + "%";
+  const box = (l, v, sub, c) => `<div class="jk"><div class="muted" style="font-size:12.5px">${l}</div><div class="num ${c || ""}" style="font-size:18px;font-weight:700">${v}</div><div class="muted" style="font-size:12px">${sub || ""}</div></div>`;
+  $("journey").innerHTML = (j.held.length || j.sold.length) ? `
+    <div class="jgrid">
+      ${box("Whole journey", R(t.total, 1), t.total_pct != null ? P(t.total_pct) + " on " + R(t.invested_ever) + " put in" : "", cls(t.total))}
+      ${box("Booked (sold)", R(t.realised, 1), t.sells + " sells" + (t.win_rate != null ? ", " + t.win_rate + "% won" : ""), cls(t.realised))}
+      ${box("Not sold yet", R(t.unrealised, 1), j.held.length + " stocks", cls(t.unrealised))}
+      ${box("Yearly return", t.yearly_return != null ? P(t.yearly_return) : "—", t.yearly_return != null ? "like an interest rate" : "needs buy dates")}
+    </div>
+    ${j.tips.length ? `<ul style="margin:10px 0 0;padding-left:18px">${j.tips.slice(0, 4).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    ${j.meta && j.meta.file ? `<div class="fine">From ${esc(j.meta.file)}${j.meta.first ? ", " + esc(j.meta.first) + " to today" : ""}</div>` : ""}`
+    : `<div class="empty">Send your broker's Excel (tradebook, P&amp;L statement or holdings) to the Telegram bot to see your whole history here.</div>`;
+  $("sold-count").textContent = j.sold.length ? j.sold.length + " sells" : "";
+  $("sold").innerHTML = j.sold.length ? j.sold.slice(0, 50).map((r) => `
+    <tr class="row" data-sym="${esc(r.symbol)}">
+      <td><div class="sym">${esc(r.symbol.replace(/\.(NS|BO)$/, ""))}</div><div class="name">${r.buy_price ? "@ " + fmt(r.buy_price, 0) + " → " + fmt(r.sell_price, 0) : ""}</div></td>
+      <td class="num hide-xs">${fmt(r.qty, 0)}</td><td class="num hide-sm">${esc(r.buy_date || "—")}</td><td class="num">${esc(r.sell_date || "—")}</td>
+      <td class="num ${cls(r.profit)}">${R(r.profit, 1)}<div style="font-size:11.5px">${P(r.pct)}</div></td>
+      <td class="num hide-sm">${r.days ?? "—"}</td>
+      <td class="num hide-xs ${cls(r.since_sale_pct)}">${P(r.since_sale_pct)}</td>
+    </tr>`).join("") : `<tr><td colspan="7" class="empty">No sells yet.</td></tr>`;
+}
+
 const takeCache = {};
 function takeHomeHtml(sym) {
   const t = takeCache[sym];
@@ -579,6 +626,14 @@ function startDemo() {
       return syms.flatMap((s, i) => headlines.slice(0, sel ? 6 : 2).map((h, j) => ({ symbol: s, label: label(s), title: (Q[s]?.name || s) + " " + headlines[(i + j) % headlines.length], link: "#", source: "Demo news", ts: Date.now() / 1000 - (i * 2 + j) * 2400 }))).sort((a, b) => b.ts - a.ts); }
     if (u.pathname === "/api/holdings" && m === "POST") { const b = JSON.parse(opts.body); const s = norm(b.symbol); if (!Q[s]) mk(s); const h = holdings[s] || { qty: 0, avg: 0 }; const price = b.price || Q[s].price; h.avg = (h.qty * h.avg + b.qty * price) / (h.qty + b.qty); h.qty += b.qty; holdings[s] = h; tick(); return { ok: true }; }
     if (u.pathname.startsWith("/api/holdings/") && m === "DELETE") { delete holdings[norm(seg)]; tick(); return { ok: true }; }
+    if (u.pathname === "/api/journey") { const sold = [
+        { symbol: "TATAMOTORS.NS", qty: 50, buy_price: 620, sell_price: 905, buy_date: "2023-04-12", sell_date: "2024-07-30", profit: 14250, pct: 46, days: 475, since_sale_pct: -16 },
+        { symbol: "WIPRO.NS", qty: 40, buy_price: 410, sell_price: 372, buy_date: "2024-01-05", sell_date: "2024-09-18", profit: -1520, pct: -9.3, days: 257, since_sale_pct: 4.2 },
+        { symbol: "SBIN.NS", qty: 30, buy_price: 560, sell_price: 780, buy_date: "2023-08-01", sell_date: "2025-02-11", profit: 6600, pct: 39.3, days: 560, since_sale_pct: 4.5 }];
+      const held = Object.keys(holdings).map((s) => ({ symbol: s })); const real = sold.reduce((a, r) => a + r.profit, 0);
+      let inv = 0, cur = 0; for (const s in holdings) { inv += holdings[s].qty * holdings[s].avg; cur += holdings[s].qty * Q[s].price; }
+      return { meta: { file: "demo-tradebook.xlsx", first: "2023-04-12" }, held, sold, tips: ["You won on 2 of 3 sells (67%).", "Good exits: TATAMOTORS fell more than 15% after you sold."],
+        totals: { total: real + cur - inv, realised: real, unrealised: cur - inv, invested_ever: inv + 52350, total_pct: (real + cur - inv) / (inv + 52350) * 100, sells: 3, win_rate: 67, yearly_return: 14.2 } }; }
     if (u.pathname === "/api/plans" && m === "POST") { const b = JSON.parse(opts.body); const s = norm(b.symbol); if (!Q[s]) mk(s); const v = String(b.value).trim(), now = Q[s].price;
       const lv = v.endsWith("%") ? now * (1 + (b.kind === "target" ? 1 : -1) * parseFloat(v) / 100) : +v; if (!(lv > 0)) throw new Error("I couldn't read that price.");
       if ((b.kind === "sl" || b.kind === "buy") && lv >= now) throw new Error("It must be below today's price (" + fmt(now, 0) + ")."); if (b.kind === "target" && lv <= now) throw new Error("A target must be above today's price.");
@@ -592,12 +647,12 @@ function startDemo() {
   } };
   const b = $("banner"); b.style.display = "block";
   b.innerHTML = "<b>Demo preview:</b> these are simulated prices and holdings. Run the StockPulse app on your computer to see your real portfolio with live NSE/BSE prices.";
-  tick(); setInterval(tick, 1000); loadNews(); select("RELIANCE.NS");
+  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); select("RELIANCE.NS");
 }
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); setInterval(loadJourney, 300000); }
 </script>
 </body>
 </html>

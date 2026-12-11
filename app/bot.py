@@ -64,6 +64,8 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /taxsaver — ways to pay less tax before 31 March (₹1.25 lakh tax-free long-term profit, booking losses)
 /sectors — how your money is spread across banks, IT, pharma and so on
 /trades — your past sells · /buydate INFY 2024-03-15 — set a buy date
+/journey — your whole journey: stocks held now, stocks sold, profit by year, lessons, and a full report
+<i>Send your broker's Excel (tradebook, P&amp;L statement or holdings) and the bot reads buys, sells and current shares from it. The file replaces your current list; write <code>add</code> with the file to add instead. /clearhistory wipes past sells.</i>
 /mf — mutual funds (add yours, see value and profit). ETFs like NIFTYBEES work like stocks
 /sip — set a monthly SIP so its units add up by themselves
 /events — results dates, dividends, bonus issues and splits for your stocks
@@ -342,7 +344,8 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/report": self.c_journey,
+                "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
@@ -452,6 +455,186 @@ class Bot:
             await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
         await self.send(chat_id, "\n".join(lines))
 
+    async def _import_statement(self, chat_id, st: dict, add_only: bool = False):
+        """A broker file is the truth: current shares become the portfolio, sold shares become past trades."""
+        from . import statement
+        kind = statement.kind_of(st)
+        note = await self.send(chat_id, "⏳ Reading your file…")
+        keys = {}
+        for group in ("buys_sells", "closed", "open", "summary"):
+            for r in st[group]:
+                keys.setdefault((r["label"], r.get("isin", "")), None)
+        sem = asyncio.Semaphore(4)
+
+        async def one(k):
+            async with sem:
+                try:
+                    return k, await self._resolve_row({"query": k[0], "isin": k[1]})
+                except Exception:  # noqa: BLE001
+                    return k, None
+        for k, sym in await asyncio.gather(*(one(k) for k in keys)):
+            keys[k] = sym
+
+        def sym_of(label, isin):
+            sym = keys.get((label, isin or ""))
+            if sym:
+                return sym, True
+            base = re.sub(r"(?i)[-\s](eq|be)$", "", label.strip()).upper()
+            return (normalize_symbol(base) if re.fullmatch(r"[A-Z0-9&\-]+", base) else base), False
+
+        warn = []
+        trades = []
+        open_lots: dict = {}
+        if st["buys_sells"]:
+            lots, tb_trades, warn = statement.replay(st["buys_sells"])
+            for t in tb_trades:
+                trades.append(t)
+            if not st["open"]:
+                for key, book in lots.items():
+                    for l in book:
+                        if l["qty"] > 1e-9:
+                            sym, _ = sym_of(l["label"], l["isin"])
+                            open_lots.setdefault(sym, []).append({"qty": round(l["qty"], 6), "price": l["price"], "date": l["date"]})
+        trades += statement.closed_to_trades(st["closed"])
+        for r in st["summary"]:
+            qty = r.get("qty") or 0
+            trades.append({"label": r["label"], "isin": r["isin"], "qty": qty,
+                           "price": round(r["sell_value"] / qty, 4) if r.get("sell_value") and qty else 0,
+                           "date": "", "cost": round(r.get("buy_value") or 0, 2), "st": 0.0, "lt": 0.0,
+                           "unknown": round(r["profit"], 2), "buy_date": None,
+                           "buy_price": round(r["buy_value"] / qty, 4) if r.get("buy_value") and qty else None,
+                           "summary_only": True})
+        missing = []
+        for r in st["open"]:
+            sym, ok = sym_of(r["label"], r["isin"])
+            if not ok:
+                missing.append(f"{r['label']} (current holding, couldn't find its live price)")
+                continue
+            avg = r["avg"]
+            if not avg:
+                q = await self.engine.get(sym)
+                avg = q.price if q else 0
+                warn.append(f"{r['label']}: no buy price in the file, used today's price")
+            open_lots.setdefault(sym, []).append({"qty": r["qty"], "price": round(avg, 4), "date": r.get("date")})
+        # trades: give each a symbol, then merge with what's saved (no duplicates)
+        for t in trades:
+            t["symbol"], t["matched"] = sym_of(t.pop("label"), t.pop("isin", ""))
+            t["source"] = "file"
+        old = self.store.data.get("trades", [])
+        sig = lambda t: (t["symbol"], t.get("date"), round(float(t.get("qty") or 0), 4), round(float(t.get("price") or 0), 2))  # noqa: E731
+        have = {sig(t) for t in old}
+        new_trades = [t for t in trades if sig(t) not in have]
+        self.store.data["trades"] = old + new_trades
+        # current holdings: the file decides (unless "add" was written with the file)
+        replaced = False
+        if open_lots or kind == "tradebook":
+            if not add_only:
+                self.store.holdings.clear()
+                self.store.data["lots"] = {}
+                replaced = True
+            for sym, book in open_lots.items():
+                book.sort(key=lambda l: l["date"] or "0000")
+                self.store.data.setdefault("lots", {})[sym] = book
+                self.store._sync_holding(sym)
+        dates = sorted(d for d in [t.get("date") for t in trades] + [t.get("buy_date") for t in trades]
+                       + [l["date"] for b in open_lots.values() for l in b] if d)
+        self.store.data["journey_meta"] = {"file": st["file"], "ts": time.time(), "kind": kind,
+                                           "first": dates[0] if dates else None, "last": dates[-1] if dates else None}
+        report = {"file": st["file"], "sheets": st["sheets"], "skipped": st["skipped"] + warn,
+                  "used": [{"sheet": u["sheet"], "header_row": u["header_row"], "rows": u["rows"], "kind": u["kind"],
+                            "columns": u["columns"]} for u in st["used"]]}
+        self.store.data["last_import"] = {
+            "ts": time.time(), "report": report, "replace": replaced,
+            "matched": [[l_, s_, sum(x["qty"] for x in open_lots.get(s_, [])), None, None]
+                        for (l_, _), s_ in keys.items() if s_ and s_ in open_lots][:80],
+            "missing": missing[:40]}
+        self.store.save()
+        if note:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+        names = {"tradebook": "your full trade history (every buy and sell)",
+                 "history": "your profit and loss statement", "holdings": "your holdings"}
+        realised = sum(t["st"] + t["lt"] + t["unknown"] for t in trades)
+        lines = [f"✅ Read {names.get(kind, 'your file')} from <b>{html.escape(st['file'])}</b>"]
+        if open_lots or replaced:
+            lines.append(f"📊 Stocks you hold now: <b>{len(self.store.holdings)}</b>"
+                         + (" (your old list was replaced by the file)" if replaced else ""))
+        if trades:
+            lines.append(f"📜 Sold trades: <b>{len(trades)}</b> ({len(new_trades)} new), booked profit "
+                         f"<b>{'+' if realised >= 0 else '-'}{rupees(abs(realised))}</b>")
+        if self.store.data["journey_meta"]["first"]:
+            lines.append(f"🗓 From {self.store.data['journey_meta']['first']} to {self.store.data['journey_meta']['last']}")
+        if missing:
+            lines.append("\n⚠️ Not added:\n" + "\n".join(f"• {html.escape(m)}" for m in missing[:10]))
+        if warn:
+            lines.append("\nℹ️ " + "\nℹ️ ".join(html.escape(w) for w in warn[:6]))
+        lines.append("\nSee the whole story: /journey · how the file was read: /lastimport")
+        await self.send(chat_id, "\n".join(lines), buttons=[("📈 My journey", "/journey"), ("📊 Portfolio", "/portfolio")])
+
+    def _link(self, chat_id, path="/") -> str | None:
+        if not config.PUBLIC_URL:
+            return None
+        key = config.dashboard_key(str(chat_id))
+        return f"{config.PUBLIC_URL}{path}" + (f"?key={key}" if key else "")
+
+    async def c_journey(self, chat_id, args):
+        from . import journey
+        for sym in list(self.store.holdings):
+            await self.engine.get(sym)
+        for t in self.store.data.get("trades", [])[-40:]:
+            if t["symbol"].endswith((".NS", ".BO")) and t["symbol"] not in self.engine.quotes:
+                try:
+                    await self.engine.get(t["symbol"])
+                except Exception:  # noqa: BLE001
+                    pass
+        j = journey.build(self.store, self.engine.quotes)
+        t = j["totals"]
+        if not j["held"] and not j["sold"]:
+            return await self.send(chat_id, "📈 Nothing to show yet. Send your broker's Excel file here: a tradebook "
+                                            "(every buy and sell), a profit and loss statement, or your holdings.")
+        sg = lambda x: ("+" if x >= 0 else "-") + rupees(abs(x))  # noqa: E731
+        lines = ["<b>📈 Your investing journey</b>"]
+        m = j["meta"]
+        if m.get("first"):
+            lines.append(f"<i>{m['first']} to today · from {html.escape(m.get('file', ''))}</i>")
+        lines += ["", f"<b>Now holding</b> {len(j['held'])} stocks: invested {rupees(t['invested_now'])}, worth "
+                      f"{rupees(t['value_now'])} → <b>{sg(t['unrealised'])}</b> (not sold yet)",
+                  f"<b>Already sold</b> {t['sells']} times → booked <b>{sg(t['realised'])}</b>"
+                  + (f", won {t['wins']} of {t['sells']} ({t['win_rate']}%)" if t["sells"] else ""),
+                  f"<b>Whole journey</b>: {sg(t['total'])}" + (f" ({t['total_pct']:+.1f}% on {rupees(t['invested_ever'])} put in)"
+                                                                if t["total_pct"] is not None else "")]
+        if t["yearly_return"] is not None:
+            lines.append(f"Yearly return (like a bank's interest rate): <b>{t['yearly_return']:+.1f}% a year</b>")
+        if t["best_sell"]:
+            b, w = t["best_sell"], t["worst_sell"]
+            lines.append(f"\n🏆 Best sell: {display_symbol(b['symbol'])} {sg(b['profit'])}"
+                         + (f" ({b['pct']:+.0f}%)" if b["pct"] is not None else ""))
+            if w["profit"] < 0:
+                lines.append(f"💔 Worst sell: {display_symbol(w['symbol'])} {sg(w['profit'])}"
+                             + (f" ({w['pct']:+.0f}%)" if w["pct"] is not None else ""))
+        if j["years"]:
+            lines.append("\n<b>By tax year</b>")
+            for y in j["years"]:
+                lines.append(f"• {('FY ' + y['fy']) if y['fy'] != 'unknown' else 'No date'}: {sg(y['profit'])} from {y['trades']} sells"
+                             + (f", tax about {rupees(y['tax'])}" if y.get("tax") else ""))
+        if j["tips"]:
+            lines.append("\n<b>💡 What your history shows</b>")
+            lines += [f"• {html.escape(x)}" for x in j["tips"][:6]]
+        link = self._link(chat_id, "/report")
+        if link:
+            lines.append(f"\n📄 Full report (every stock, charts, save as PDF):\n{html.escape(link)}")
+        await self.send(chat_id, "\n".join(lines),
+                        buttons=[[("📜 Sold stocks", "/trades"), ("📊 Holding now", "/portfolio")],
+                                 [("💰 Profit & tax", "/pnl"), ("🔎 How the file was read", "/lastimport")]])
+
+    async def c_clearhistory(self, chat_id, args):
+        if not args or args[0].lower() != "yes":
+            return await self.send(chat_id, "This deletes all your past sells (booked profit history). Your current "
+                                            "stocks stay. To confirm, send <code>/clearhistory yes</code>")
+        self.store.data["trades"] = []
+        self.store.data.pop("journey_meta", None)
+        self.store.save()
+        await self.send(chat_id, "🗑 Past sells cleared. Send your broker's file again to rebuild them.")
+
     async def c_lastimport(self, chat_id, args):
         li = self.store.data.get("last_import")
         if not li:
@@ -465,10 +648,17 @@ class Bot:
         if rep.get("sheets"):
             lines.append("Sheets in the file: " + html.escape(", ".join(rep["sheets"])))
         for u in rep.get("used", []):
-            cols = [f"{k.replace('_', ' ')} = “{html.escape(str(u[k]))}”" for k in ("symbol", "quantity", "avg_price", "isin", "buy_date") if u.get(k)]
-            missing_cols = [k.replace("_", " ") for k in ("avg_price", "buy_date") if not u.get(k)]
+            if u.get("columns"):
+                cols = [f"{k.replace('_', ' ')} = “{html.escape(v)}”" for k, v in u["columns"].items()]
+                missing_cols = []
+                kinds = {"tradebook": "buys and sells", "closed": "sold shares", "summary": "profit per stock",
+                         "holdings": "current holdings"}
+                u = dict(u, sheet=f"{u['sheet']} ({kinds.get(u.get('kind'), u.get('kind'))})")
+            else:
+                cols = [f"{k.replace('_', ' ')} = “{html.escape(str(u[k]))}”" for k in ("symbol", "quantity", "avg_price", "isin", "buy_date") if u.get(k)]
+                missing_cols = [k.replace("_", " ") for k in ("avg_price", "buy_date") if not u.get(k)]
             lines.append(f"\n<b>Sheet {html.escape(str(u['sheet']))}</b>" + (f", headings on row {u['header_row']}" if u.get("header_row") else "")
-                         + f": read {u['rows']} rows\n    Columns used: " + "; ".join(cols)
+                         + f": read {u['rows']} row{'s' if u['rows'] != 1 else ''}\n    Columns used: " + "; ".join(cols)
                          + (f"\n    Not found: {', '.join(missing_cols)}" + (" (used today's price as the buy price)" if "avg price" in missing_cols else "")
                             if missing_cols else ""))
         m = li.get("matched") or []
@@ -482,7 +672,7 @@ class Bot:
         if li.get("missing"):
             lines.append("\n<b>⚠️ Not imported</b>")
             lines += [f"• {html.escape(x)}" for x in li["missing"][:20]]
-        for sk in (rep.get("skipped") or [])[:10]:
+        for sk in (rep.get("skipped") or [])[:15]:
             if sk not in (li.get("missing") or []):
                 lines.append(f"  ↳ {html.escape(sk)}")
         if li.get("replace"):
@@ -509,6 +699,10 @@ class Bot:
             return await self.send(chat_id, "Couldn't download that file from Telegram, please try again.")
         try:
             r = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
+            from . import statement
+            st = statement.parse(r.content, name)
+            if statement.kind_of(st) != "empty":
+                return await self._import_statement(chat_id, st, add_only="add" in (caption or "").lower().split())
             rows, bad, report = parse_file_report(r.content, name)
         except Exception as e:  # noqa: BLE001
             log.exception("import file failed")
@@ -1771,7 +1965,8 @@ class Bot:
         await self.send(chat_id, "👇 Menu", menu=True)
 
     async def c_more(self, chat_id, args):
-        rows = [[("👁 Watchlist", "/watchlist"), ("📰 News", "/news")],
+        rows = [[("📈 My journey & report", "/journey")],
+                [("👁 Watchlist", "/watchlist"), ("📰 News", "/news")],
                 [("📅 Events", "/events"), ("📉 Growth chart", "/growth")],
                 [("🔔 Price alerts", "/alerts"), ("💰 Profit & tax", "/pnl")],
                 [("🧾 Tax saver", "/taxsaver"), ("🧩 Sectors", "/sectors")],
@@ -1918,7 +2113,7 @@ class Bot:
             text += "\n" + mft
         await self.send(chat_id, text,
                         buttons=[[("🔄 Refresh", "/portfolio"), ("💡 Advice", "/advice")],
-                                 [("📊 Growth", "/growth"), ("📅 Events", "/events")],
+                                 [("📊 Growth", "/growth"), ("📈 My journey", "/journey")],
                                  [("🛑 Stop losses & targets", "/plans"), ("💸 If I sell now", "/sellnow")],
                                  [("🧾 Tax saver", "/taxsaver"), ("🧩 Sectors", "/sectors")]] if self.store.holdings else None)
 
@@ -2049,12 +2244,19 @@ class Bot:
     async def c_trades(self, chat_id, args):
         tr = self.store.data.get("trades", [])
         if not tr:
-            return await self.send(chat_id, "No sells recorded yet. Record one with <code>/sell INFY 5 1650</code>")
-        lines = ["<b>Your sells</b> (latest first)"]
-        for t in sorted(tr, key=lambda t: t["date"], reverse=True)[:25]:
+            return await self.send(chat_id, "No sells recorded yet. Send your broker's profit and loss Excel, or record one "
+                                            "with <code>/sell INFY 5 1650</code>")
+        lines = [f"<b>📜 Stocks you sold</b> ({len(tr)}, latest first)"]
+        for t in sorted(tr, key=lambda t: t.get("date") or "", reverse=True)[:30]:
             g = t["st"] + t["lt"] + t["unknown"]
-            lines.append(f"{t['date']} · {display_symbol(t['symbol'])} {t['qty']:g} @ {inr(t['price'])} → {signed(g)}")
-        await self.send(chat_id, "\n".join(lines))
+            pct = f" ({g / t['cost'] * 100:+.0f}%)" if t.get("cost") else ""
+            bought = f"bought {t['buy_date']} @ {rupees(t['buy_price'])}, " if t.get("buy_date") and t.get("buy_price") else ""
+            lines.append(f"{arrow(g)} <b>{display_symbol(t['symbol'])}</b> {t['qty']:g}: {bought}"
+                         f"sold {t.get('date') or '(no date)'} @ {rupees(t['price']) if t.get('price') else '?'} → "
+                         f"{'+' if g >= 0 else '-'}{rupees(abs(g))}{pct}")
+        if len(tr) > 30:
+            lines.append(f"…and {len(tr) - 30} more: see the full report with /journey")
+        await self.send(chat_id, "\n".join(lines)[:4000])
 
     async def c_pnl(self, chat_id, args):
         fy = args[0] if args and re.fullmatch(r"\d{4}-\d{2}", args[0]) else tax.current_fy()

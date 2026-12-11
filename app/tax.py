@@ -42,6 +42,8 @@ def pull_date(text: str) -> tuple[str, str | None]:
 
 
 def fy_of(d: str) -> str:
+    if not d or not re.match(r"\d{4}-\d{2}", str(d)):
+        return "unknown"
     y, m = int(d[:4]), int(d[5:7])
     start = y if m >= 4 else y - 1
     return f"{start}-{str(start + 1)[2:]}"

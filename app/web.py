@@ -173,6 +173,32 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         store.watch(sym)
         return {"ok": True}
 
+    async def _journey():
+        from . import journey
+        for sym in list(store.holdings):
+            await engine.get(sym)
+        sold = {t["symbol"] for t in store.data.get("trades", [])[-60:] if t["symbol"].endswith((".NS", ".BO"))}
+        sem = asyncio.Semaphore(4)
+
+        async def one(sym):
+            async with sem:
+                try:
+                    await engine.get(sym)
+                except Exception:  # noqa: BLE001
+                    pass
+        await asyncio.gather(*(one(x) for x in sold if x not in engine.quotes))
+        return journey.build(store, engine.quotes)
+
+    @app.get("/api/journey")
+    async def api_journey():
+        return await _journey()
+
+    @app.get("/report")
+    async def report_page():
+        from . import report
+        name = (store.root.get("names") or {}).get(str(store.uid), "") if store.uid else ""
+        return HTMLResponse(report.render(await _journey(), name))
+
     @app.post("/api/plans")
     async def set_level(lv: Level):
         from . import levels
