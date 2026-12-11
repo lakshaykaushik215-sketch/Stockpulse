@@ -465,7 +465,10 @@ function adviceHtml(sym) {
   const o = a.outlook || {};
   const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
   const ai = a.ai || {};
-  const aiLine = ai.trusted && ai.prob_up != null
+  const lean = ai.team && ai.call_prob != null ? (ai.call_prob - (ai.up_rate || 0.5) >= 0.02 ? "leaning up" : ai.call_prob - (ai.up_rate || 0.5) <= -0.02 ? "leaning down" : "no clear direction") : "";
+  const aiLine = ai.team && ai.call_prob != null
+    ? `AI team (RNN, LSTM, GRU): ${lean} for the next 5 days, ${Math.round(ai.call_prob * 100)}% chance higher (${ai.weight >= 0.99 ? "counts fully" : ai.weight > 0 ? "counts a little" : "for information only"})`
+    : ai.trusted && ai.prob_up != null
     ? `AI (${esc(ai.best)}, best of 3 for this stock): expects it to ${ai.prob_up >= 0.55 ? "go up" : ai.prob_up <= 0.45 ? "go down" : "move sideways"} next week`
     : ai.ok ? "AI models: no reliable pattern for this stock, so they're left out" : "";
   const todo = { BUY: "Good time to buy.", HOLD: "Wait. Not a clear buy right now.", SELL: "Avoid buying now." }[a.verdict];

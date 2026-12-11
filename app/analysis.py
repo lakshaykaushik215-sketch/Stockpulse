@@ -141,7 +141,14 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
     formula = {"score": round(formula_score, 1), "verdict": to_verdict(formula_score), "reasons": list(reasons)}
 
     # 4. AI time-series models
-    ai = ml.cached(sym)
+    from . import pool
+    ai = None
+    try:
+        ai = await pool.view_for(source, sym)       # team AI (trained on many stocks), works for every stock
+    except Exception:  # noqa: BLE001
+        ai = None
+    if ai is None:
+        ai = ml.cached(sym)
     if deep and ai is None:
         try:
             ai = await ml.run_for(source, sym)
@@ -253,7 +260,8 @@ def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: 
     """How each input pushed the answer, so the final call is easy to follow."""
     def pts(v):
         return f"{v:+.1f}" if v else "0"
-    ai_name = f"AI model ({ai['best']})" if ai and ai.get("ok") and ai.get("trusted") else "AI models"
+    ai_name = ("AI team (RNN+LSTM+GRU)" if ai and ai.get("team") else
+               f"AI model ({ai['best']})" if ai and ai.get("ok") and ai.get("trusted") else "AI models")
     names = [("analysts", "Analysts"), ("trend", "Price trend"), ("news", "News mood"), ("ai", ai_name)]
     if llm.enabled() or (claude and not claude.get("error")):
         names.append(("claude", "Claude"))

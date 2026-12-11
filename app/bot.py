@@ -91,7 +91,8 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /advice TCS — should I buy, hold or sell? Plus the likely high and low
 /why TCS — the full reasoning behind it (technical details)
 /advice — quick view on every stock you hold
-/aimodels TCS — how the RNN, LSTM and GRU AI models did in testing on a stock
+/aimodels — how the AI team (RNN, LSTM and GRU together) did in testing
+/picks — today's buy ideas (strong for the last 5 days, checked by the AI team) and your weak stocks. Sent every trading day at 8:45 AM; <code>/picks off</code> to stop
 You also get a morning brief at 8:50 AM on trading days (yesterday's result, today's events, stop losses that are close, SIPs, news), and a message if the view on a stock you hold changes.
 
 <b>Automatic updates</b>
@@ -110,11 +111,12 @@ Your portfolio is private: other people using this bot can't see it."""
 
 
 MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["🔍 Find stock", "➕ Add stock"],
-             ["💸 Sell now?", "🛑 Stop loss"], ["📈 Market", "⚙️ More"]]
+             ["💸 Sell now?", "🛑 Stop loss"], ["🌅 Today's picks", "⚙️ More"]]
 MENU_ACTIONS = {"📊 Portfolio": "/portfolio", "💡 Advice": "/advice", "📈 Market": "/market", "📰 News": "/news",
                 "🔍 Find stock": "ask:find", "➕ Add stock": "ask:add", "📅 Events": "/events",
                 "📉 Growth": "/growth", "🔔 Alerts": "/alerts", "⚙️ More": "/more",
-                "👁 Watchlist": "/watchlist", "💸 Sell now?": "/sellnow", "🛑 Stop loss": "/plans"}
+                "👁 Watchlist": "/watchlist", "💸 Sell now?": "/sellnow", "🛑 Stop loss": "/plans",
+                "🌅 Today's picks": "/picks"}
 ASK_PROMPTS = {
     "find": ("🔍 Type a stock name or symbol, like <code>Reliance</code> or <code>TCS</code>", "/p "),
     "add": ("➕ Send the stock, quantity and buy price, like <code>INFY 10 1500</code>.\n"
@@ -248,7 +250,7 @@ class Bot:
                 ("menu", "Show the buttons"), ("portfolio", "My stocks and profit"),
                 ("advice", "Buy, hold or sell?"), ("p", "Price of a stock: /p RELIANCE"),
                 ("sellnow", "Real profit if I sell now"), ("plans", "Stop loss and targets"),
-                ("more", "Everything else"), ("help", "All commands")]])
+                ("picks", "Today's buy ideas"), ("more", "Everything else"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
         asyncio.create_task(self.scheduler())
         asyncio.create_task(self.ai_warmup())
@@ -344,7 +346,7 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/report": self.c_journey,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -757,7 +759,10 @@ class Bot:
             val, pct = o["watch"]
             lines.append(f"⚠️ Careful below {rupees(val)} ({pct:+d}%): if it falls under this, the trend is getting weak")
         ai = a.get("ai") or {}
-        if ai.get("trusted") and ai.get("prob_up") is not None:
+        if ai.get("team") and ai.get("call_prob") is not None:
+            from . import ml
+            lines.append("🤖 " + ml.team_summary(ai))
+        elif ai.get("trusted") and ai.get("prob_up") is not None:
             p = ai["prob_up"]
             d = "go up" if p >= 0.55 else "go down" if p <= 0.45 else "move sideways"
             from . import ml
@@ -1582,6 +1587,43 @@ class Bot:
             syms = [s for s in self.store.holdings if not s.startswith("^")]
         if not syms:
             return await self.send(chat_id, "Send <code>/aimodels TCS</code>, or add holdings first.")
+        from . import pool, picks
+        if not pool.ready():
+            await self.send(chat_id, "⏳ Training the AI team (RNN, LSTM and GRU) on about 60 stocks… "
+                                     "this takes a few minutes once a day.")
+        rep = await pool.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
+        if rep:
+            t = rep["models"]
+            w = rep["weight"]
+            lines = ["<b>🤖 AI team: test results</b>",
+                     f"RNN, LSTM and GRU learned together from {rep['stocks']} stocks' daily prices, then were tested on "
+                     f"{rep['test_windows']:,} recent 5-day periods they had never seen.\n",
+                     "Right about the 5-day direction:",
+                     "  " + " · ".join(f"{k} {t[k]['accuracy'] * 100:.1f}%" for k in ml.MODELS)
+                     + f" · <b>team {t['TEAM']['accuracy'] * 100:.1f}%</b> (always guessing the usual direction: {rep['baseline'] * 100:.1f}%)",
+                     f"Picking days: its most bullish 30% of calls beat its most bearish 30% by "
+                     f"<b>{t['TEAM'].get('top_vs_bottom', 0):+.2f}%</b> per 5 days.",
+                     f"So it counts with <b>{'full' if w >= 0.99 else str(round(w * 100)) + '%' if w > 0 else 'no'} weight</b> in the advice"
+                     + (" (clearly better than luck)." if w >= 0.99 else " (only a little better than luck)." if w > 0
+                        else " right now (not clearly better than luck); you still see its view.")]
+            rows = []
+            for s in syms[:20]:
+                v = await pool.view_for(self.engine.source, s)
+                if not v:
+                    rows.append(f"<b>{display_symbol(s)}</b>: not enough price history")
+                    continue
+                st = v.get("stock_test")
+                rows.append(f"<b>{display_symbol(s)}</b>: {ml.lean(v).replace('flat', 'no clear direction').replace('up', 'leaning up').replace('down', 'leaning down')}, "
+                            f"{round(v['call_prob'] * 100)}% chance higher in 5 days"
+                            + (f" · on its own test days right {st['accuracy'] * 100:.0f}%" if st else ""))
+            if rows:
+                lines += ["", "<b>Your stocks now</b>"] + rows
+            ra, ta = ml.track()
+            if ta >= 5:
+                lines.append(f"\n📒 Live record so far: right {ra} of {ta} calls ({round(ra / ta * 100)}%)")
+            lines.append("\n<i>Stock prices are mostly noise, so even a good model is right only a bit more than half "
+                         "the time. That's why it is one vote among analysts, trend and news.</i>")
+            return await self.send(chat_id, "\n".join(lines))
         if any(ml.cached(s) is None for s in syms):
             await self.send(chat_id, f"⏳ Training RNN, LSTM and GRU on {len(syms)} stock{'s' if len(syms) > 1 else ''} "
                                      "(about 30 seconds each the first time today)…")
@@ -1650,10 +1692,17 @@ class Bot:
         """Train the AI models for everyone's holdings once a day, one stock at a time."""
         from . import ml
         await asyncio.sleep(60)
+        from . import pool, picks
         while True:
             syms = sorted({s for u in self.store.root["users"].values() for s in u.get("holdings", {})
                            if not s.startswith("^")})
+            try:
+                await pool.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
+            except Exception:  # noqa: BLE001
+                log.exception("team AI training")
             for s in syms:
+                if pool.ready():
+                    break                    # the team AI covers every stock; no need for one model per stock
                 if ml.cached(s) is None:
                     try:
                         await ml.run_for(self.engine.source, s)
@@ -1662,6 +1711,112 @@ class Bot:
                     await asyncio.sleep(5)
             await self.save_ai_log()
             await asyncio.sleep(1800)
+
+    # ---------- morning picks ----------
+    def _picks_log(self) -> dict:
+        owners = self.owners()
+        if not owners:
+            return {}
+        u = self.store.root["users"].setdefault(str(owners[0]), {})
+        return u.setdefault("picks_log", {})
+
+    def _universe_extra(self) -> list[str]:
+        out = set()
+        for u in self.store.root["users"].values():
+            out |= set(u.get("holdings", {})) | set(u.get("watchlist", []))
+        return sorted(x for x in out if not x.startswith("^"))
+
+    async def picks_text(self, uid=None) -> tuple[str, list]:
+        from . import picks
+        pk = await picks.compute(self.engine.source, self._universe_extra())
+        log_ = self._picks_log()
+        hist_days = sorted(log_)
+        lines = [f"<b>🌅 Morning picks</b> · {datetime.now(IST).strftime('%a %d %b')}",
+                 f"<i>Checked {pk['checked']} stocks. {pk['strong']} were strong for the last 5 trading days "
+                 f"(Nifty {pk['nifty_r5'] * 100:+.1f}% in that time).</i>"]
+        btns = []
+        if pk["buys"]:
+            lines.append("\n<b>🟢 Worth a look to buy</b>")
+            for i, w in enumerate(pk["buys"], 1):
+                sym = w["symbol"]
+                p = picks.plan(w)
+                streak = sum(1 for d in hist_days[-5:] if any(x[0] == sym for x in log_.get(d, [])))
+                ai = w.get("ai")
+                ai_txt = ""
+                if ai and ai.get("calib_up") is not None:
+                    ai_txt = (f"\n    🤖 AI team: {round(ai['calib_up'] * 100)}% chance higher in 5 days"
+                              + ("" if ai["weight"] > 0 else " (for information only)"))
+                lines.append(f"{i}. <b>{display_symbol(sym)}</b> {rupees(w['price'])} · last 5 days {w['r5'] * 100:+.1f}% "
+                             f"({w['up_days']} of 5 days up)"
+                             + (f" · on the list {streak + 1} days" if streak else " · new today")
+                             + f"\n    Next week likely {rupees(p['lo'])} to {rupees(p['hi'])} · stop loss {rupees(p['stop'])}"
+                             + ai_txt)
+                btns.append([(f"💡 {display_symbol(sym)}"[:20], f"/advice {sym}"), ("🛒 Buy at…", f"/setlevel buy {sym}"),
+                             ("👁 Watch", f"/watch {sym}")])
+        else:
+            lines.append("\nNo stock passed every 5-day check today. Waiting is a fine choice on days like this.")
+        if uid is not None:
+            weak = await picks.weak_holdings(self.engine.source, self.store.holdings)
+            if weak:
+                lines.append("\n<b>🔴 Your stocks looking weak (last 5 days)</b>")
+                for w in weak[:5]:
+                    h = self.store.holdings[w["symbol"]]
+                    lq = self.engine.quotes.get(w["symbol"])
+                    now_p = lq.price if lq else w["price"]
+                    gain = (now_p / h["avg"] - 1) * 100 if h.get("avg") else 0
+                    lines.append(f"• <b>{display_symbol(w['symbol'])}</b> {w['r5'] * 100:+.1f}% in 5 days, "
+                                 f"{w['down_days']} of 5 days down · you're {gain:+.0f}%"
+                                 + "\n    👉 Think about selling, or set a stop loss near "
+                                 + rupees(now_p * 0.97))
+                    btns.append([(f"🛑 Stop loss {display_symbol(w['symbol'])}"[:28], f"/setlevel sl {w['symbol']}"),
+                                 ("💸 Sell now?", f"/sellnow {w['symbol']}")])
+        res = await picks.results(self.engine.source, log_, picks._today())
+        if res:
+            lines.append(f"\n📊 Picks from {res['day']}: {res['avg'] * 100:+.1f}% on average, {res['up']} of {res['n']} up"
+                         + (f" (Nifty {res['nifty'] * 100:+.1f}%)" if res.get("nifty") is not None else ""))
+        lines.append("\n<i>How: only stocks up over the last 5 days, beating the Nifty, up on 3+ of the 5 days and above "
+                     "their 20-day average every day, then checked by the AI team. Ideas, not advice: use a stop loss.</i>")
+        return "\n".join(lines), btns[:8]
+
+    async def c_picks(self, chat_id, args):
+        from . import picks
+        if args and args[0].lower() in ("on", "off"):
+            self.store.settings["picks"] = args[0].lower()
+            self.store.save()
+            return await self.send(chat_id, "🌅 Morning picks " + ("on: every trading day at 8:45 AM." if args[0].lower() == "on"
+                                                                  else "off. Turn back on with /picks on"))
+        note = None
+        if picks._today_picks.get("day") != picks._today():
+            note = await self.send(chat_id, "🌅 Checking about 60 stocks' last 5 days and asking the AI team… "
+                                            "this can take a few minutes the first time today.")
+        text, btns = await self.picks_text(uid=chat_id)
+        if note:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+        await self.send(chat_id, text, buttons=btns or None)
+
+    async def picks_job(self, sent: set):
+        """Work out the picks from 8:00, send them at 8:45 (market opens 9:15)."""
+        from . import picks
+        now = datetime.now(IST)
+        if now.weekday() >= 5:
+            return
+        day = now.strftime("%Y-%m-%d")
+        if now.hour == 8 and now.minute < 40 and f"{day} picks-compute" not in sent:
+            sent.add(f"{day} picks-compute")
+            try:
+                pk = await picks.compute(self.engine.source, self._universe_extra())
+                picks.record(self._picks_log(), pk)
+                owners = self.owners()
+                if owners:
+                    self.store.save(str(owners[0]))
+            except Exception:  # noqa: BLE001
+                log.exception("morning picks")
+        key = f"{self.store.uid} {day} picks"
+        if (now.hour == 8 and 45 <= now.minute < 58 and key not in sent
+                and self.store.settings.get("picks", "on") != "off"):
+            sent.add(key)
+            text, btns = await self.picks_text(uid=self.store.uid)
+            await self.send(self.store.chat_id, text, buttons=btns or None)
 
     async def portfolio_advice(self, title: str) -> str:
         sem = asyncio.Semaphore(3)
@@ -1903,6 +2058,7 @@ class Bot:
                         await self.event_reminders(sent)
                         await self.growth_snapshot(sent)
                         await self.sip_jobs(sent)
+                        await self.picks_job(sent)
                         await self._schedule_user(sent)
                     except Exception:  # noqa: BLE001
                         log.exception("scheduler error")
@@ -1965,7 +2121,7 @@ class Bot:
         await self.send(chat_id, "👇 Menu", menu=True)
 
     async def c_more(self, chat_id, args):
-        rows = [[("📈 My journey & report", "/journey")],
+        rows = [[("📈 Market", "/market"), ("📈 My journey", "/journey")],
                 [("👁 Watchlist", "/watchlist"), ("📰 News", "/news")],
                 [("📅 Events", "/events"), ("📉 Growth chart", "/growth")],
                 [("🔔 Price alerts", "/alerts"), ("💰 Profit & tax", "/pnl")],

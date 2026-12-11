@@ -430,8 +430,22 @@ async def run_for(source, symbol: str) -> dict:
         _running.pop(symbol, None)
 
 
+def lean(res: dict) -> str:
+    """'up', 'down' or 'flat' for the team AI: how its call did in testing vs. the usual."""
+    p, base = res.get("call_prob"), res.get("up_rate", 0.5)
+    if p is None:
+        return "flat"
+    d = p - base
+    return "up" if d >= 0.02 else "down" if d <= -0.02 else "flat"
+
+
 def vote(res: dict | None) -> float:
     """The AI's vote for the combined score: -2..+2, zero when the models aren't trustworthy."""
+    if res and res.get("team"):
+        if not res.get("weight") or res.get("call_prob") is None:
+            return 0.0
+        d = (res["call_prob"] - res.get("up_rate", 0.5)) / 0.03
+        return round(max(-2.0, min(2.0, d)) * res["weight"] * 2) / 2
     if not res or not res.get("ok") or not res.get("trusted") or "prob_up" not in res:
         return 0.0
     p = res["prob_up"]
@@ -446,8 +460,39 @@ def vote(res: dict | None) -> float:
     return 0.0
 
 
+def team_summary(res: dict) -> str:
+    """One short line for the simple answer."""
+    word = {"up": "leaning up", "down": "leaning down", "flat": "no clear direction"}[lean(res)]
+    w = res.get("weight") or 0
+    how = "counts fully" if w >= 0.99 else "counts a little" if w > 0 else "for information only"
+    return (f"AI team (RNN, LSTM, GRU): {word} for the next {res['horizon']} days, "
+            f"{round(res['call_prob'] * 100)}% chance higher ({how})")
+
+
 def explain(res: dict | None) -> list[str]:
     """Plain-language lines for the explanation."""
+    if res and res.get("team"):
+        each = res["each"]
+        agree = len({v >= 0.5 for v in each.values()}) == 1
+        lines = [f"AI team: RNN, LSTM and GRU vote together. They learned from {res['stocks']} stocks' daily prices "
+                 f"and were tested on {res['test_windows']:,} past 5-day periods they had never seen.",
+                 f"Now: {lean(res).replace('flat', 'no clear direction').replace('up', 'leaning up').replace('down', 'leaning down')}. "
+                 f"In testing, when the team was this {'bullish' if res['rank'] >= 50 else 'bearish'} "
+                 f"(more than {res['rank'] if res['rank'] >= 50 else 100 - res['rank']}% of its calls), the price was higher "
+                 f"5 days later {round(res['call_prob'] * 100)}% of the time"
+                 + (f", average move {res['calib_ret']:+.1f}%" if res.get("calib_ret") is not None else "") + ".",
+                 "Each model: " + ", ".join(f"{k} {'up' if v >= 0.5 else 'down'}" for k, v in each.items())
+                 + (" (all agree)" if agree else " (they disagree, so the call is weaker)")]
+        tt = res["team_test"]
+        w = res.get("weight") or 0
+        lines.append(f"How much it counts: {'full weight' if w >= 0.99 else f'{round(w * 100)}% weight' if w > 0 else 'not counted'}. "
+                     f"In testing its most bullish calls beat its most bearish by {tt.get('top_vs_bottom', 0):+.2f}% per 5 days "
+                     f"(needs to be clearly more than luck to count fully).")
+        st = res.get("stock_test")
+        if st:
+            lines.append(f"On this stock's own test days it was right {st['accuracy'] * 100:.0f}% of the time "
+                         f"(a fixed guess got {st['baseline'] * 100:.0f}%).")
+        return lines
     if not res:
         return ["AI models: still training for this stock, ask again in a minute"]
     if not res.get("ok"):
