@@ -100,6 +100,20 @@
   .verdict { display: inline-block; font-weight: 750; padding: 3px 10px; border-radius: 6px; margin-right: 8px; }
   .verdict.BUY { background: var(--up-bg); color: var(--up); } .verdict.SELL { background: var(--down-bg); color: var(--down); }
   .verdict.HOLD { background: rgba(214,160,20,.16); color: #b8860b; }
+  .quick { grid-column: 1 / -1; display: flex; gap: 8px; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
+  .quick a { flex: 0 0 auto; text-decoration: none; color: var(--text); background: var(--card); border: 1px solid var(--line);
+             border-radius: 999px; padding: 8px 14px; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
+  .quick a:hover { border-color: var(--accent); color: var(--accent); }
+  .chip { display: inline-block; font-size: 11px; font-weight: 700; padding: 1px 7px; border-radius: 999px; margin-top: 3px; }
+  .chip.BUY { background: var(--up-bg); color: var(--up); } .chip.SELL { background: var(--down-bg); color: var(--down); }
+  .chip.HOLD, .chip.WAIT { background: rgba(214,160,20,.16); color: #b8860b; }
+  .todo { font-size: 15px; font-weight: 700; margin: 8px 0 6px; }
+  .facts { list-style: none; padding: 0 !important; margin: 6px 0 !important; }
+  .facts li { padding: 5px 0; border-bottom: 1px dashed var(--line); }
+  .abtns { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0 4px; }
+  .abtns .btn { font-size: 13px; padding: 7px 12px; }
+  .pick { padding: 9px 0; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .pick:last-child { border-bottom: 0; }
   .fine { font-size: 11.5px; color: var(--muted); margin-top: 8px; }
   .banner { grid-column: 1 / -1; background: var(--up-bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px 14px; font-size: 13px; display: none; }
 
@@ -164,9 +178,20 @@
     <div class="card stat"><div class="label">NIFTY 50</div><div class="value num" id="s-nifty">—</div><div class="sub num" id="s-nifty-chg"></div></div>
   </section>
 
+  <nav class="quick">
+    <a href="#holdings-card">💡 Advice</a>
+    <a href="#picks-card">🌅 Today's picks</a>
+    <a href="#plans-card">🛑 Stop loss</a>
+    <a href="#score-card">📊 Scorecard</a>
+    <a href="#score-card">🎮 Practice</a>
+    <a href="#journey-card">📈 My journey</a>
+    <a href="/api/export.xlsx" id="dl-excel">📥 Download Excel</a>
+  </nav>
+
   <div style="display:grid; gap:16px; min-width:0">
-    <section class="card">
+    <section class="card" id="holdings-card">
       <h2>My holdings <small id="h-count"></small></h2>
+      <div class="fine" style="margin:-6px 0 8px">Tap a stock to see what to do with it.</div>
       <div class="scroll-x">
       <table>
         <thead><tr><th>Stock</th><th class="hide-xs">Qty</th><th class="hide-sm">Avg</th><th>LTP</th><th>Day</th><th>P&amp;L</th><th class="hide-sm">Day high</th><th class="hide-xs">From ATH</th><th class="hide-sm">Value</th><th></th></tr></thead>
@@ -230,6 +255,14 @@
   <div style="display:grid; gap:16px; align-content:start; min-width:0">
     <section class="card detail" id="detail">
       <div class="empty">Pick a stock from your holdings, watchlist, the ticker or search.</div>
+    </section>
+    <section class="card" id="picks-card">
+      <h2>🌅 Today's picks <small>strong for 5 days</small></h2>
+      <div id="picks"><div class="empty">Loading…</div></div>
+    </section>
+    <section class="card" id="score-card">
+      <h2>📊 Was the advice right?</h2>
+      <div id="score"><div class="empty">Loading…</div></div>
     </section>
     <section class="card news">
       <h2>News <div class="tabs"><button id="tab-mine" class="on">My stocks</button><button id="tab-sel">Selected</button></div></h2>
@@ -300,7 +333,7 @@ function render(s) {
   $("h-count").textContent = p.rows.length ? p.rows.length + " stocks" : "";
   $("holdings").innerHTML = p.rows.length ? p.rows.map((r) => `
     <tr class="row ${flash(r.symbol, r.ltp)}" data-sym="${esc(r.symbol)}">
-      <td><div class="sym">${esc(q[r.symbol]?.label || r.symbol)}</div><div class="name"><span class="show-xs">${fmt(r.qty, 0)} sh · </span>${esc(r.name)}</div></td>
+      <td><div class="sym">${esc(q[r.symbol]?.label || r.symbol)}</div><div class="name"><span class="show-xs">${fmt(r.qty, 0)} sh · </span>${esc(r.name)}</div>${chip((s.advice || {})[r.symbol])}</td>
       <td class="num hide-xs">${fmt(r.qty, 0)}</td><td class="num hide-sm">${fmt(r.avg)}</td>
       <td class="num"><b>${fmt(r.ltp)}</b></td>
       <td class="num"><span class="pill ${cls(r.day_pct)}">${sgn(r.day_pct)}%</span></td>
@@ -364,6 +397,16 @@ function renderTape() {
   });
 }
 
+function adviceWord(label) {
+  if (!label) return null;
+  const u = label.toUpperCase();
+  return u.includes("DON'T SELL") ? "WAIT" : u.includes("SELL") ? "SELL" : u.includes("BUY") ? "BUY" : "HOLD";
+}
+function chip(label) {
+  const w = adviceWord(label);
+  return w ? `<span class="chip ${w}" title="${esc(label)}">${w === "WAIT" ? "WAIT, DON'T SELL" : w}</span>` : "";
+}
+
 // ---------------- stock detail ----------------
 async function select(sym) {
   selected = sym; chartPts = [];
@@ -374,6 +417,7 @@ async function select(sym) {
     if (state && !state.quotes[selected]) state.quotes[selected] = qd;
     chartPts = await api("/api/chart/" + encodeURIComponent(selected));
     renderDetail();
+    if (!adviceCache[selected]) loadAdvice(selected);
     if (newsMode === "sel") loadNews();
   } catch (e) { $("detail").innerHTML = `<div class="empty">Couldn't load ${esc(sym)}: ${esc(e.message)}</div>`; }
 }
@@ -459,48 +503,100 @@ const adviceCache = {};
 function adviceHtml(sym) {
   const a = adviceCache[sym];
   if (!a) return `<button class="btn ghost" data-advice="${esc(sym)}">Should I buy, hold or sell?</button>`;
-  if (a === "loading") return `<span class="muted">Checking analysts, trend, news and AI models… (the first check on a stock can take a minute)</span>`;
-  if (a.error) return `<span class="muted">Couldn't get a view right now.</span>`;
+  if (a === "loading") return `<span class="muted">Checking analysts, trend, news, the chart and the AI team… (the first check on a stock can take a minute)</span>`;
+  if (a.error) return `<span class="muted">Couldn't get a view right now. <a href="#" data-advice="${esc(sym)}">Try again</a></span>`;
   const c = a.claude && !a.claude.error ? a.claude : null;
   const o = a.outlook || {};
   const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
+  const pct = (x, p) => (x / p - 1) * 100;
+  const q = state?.quotes[sym] || {}, price = q.price || 0;
   const ai = a.ai || {};
   const ch = a.chart;
-  const lean = ai.team && ai.call_prob != null ? (ai.call_prob - (ai.up_rate || 0.5) >= 0.02 ? "leaning up" : ai.call_prob - (ai.up_rate || 0.5) <= -0.02 ? "leaning down" : "no clear direction") : "";
-  const aiLine = ai.team && ai.call_prob != null
-    ? `AI team (RNN, LSTM, GRU): ${lean} for the next 5 days, ${Math.round(ai.call_prob * 100)}% chance higher (${ai.weight >= 0.99 ? "counts fully" : ai.weight > 0 ? "counts a little" : "for information only"})`
-    : ai.trusted && ai.prob_up != null
-    ? `AI (${esc(ai.best)}, best of 3 for this stock): expects it to ${ai.prob_up >= 0.55 ? "go up" : ai.prob_up <= 0.45 ? "go down" : "move sideways"} next week`
-    : ai.ok ? "AI models: no reliable pattern for this stock, so they're left out" : "";
-  const todo = { BUY: "Good time to buy.", HOLD: "Wait. Not a clear buy right now.", SELL: "Avoid buying now." }[a.verdict];
-  const simple = `<div><span class="verdict ${esc(a.verdict)}">${esc(a.verdict)}</span> ${esc(o.line || "")}</div>
-    <div style="margin-top:6px"><b>👉 ${esc(a.personal ? a.personal : todo)}</b></div>
-    <ul>
-      ${o.week ? `<li>Next week: likely ${r(o.week[0])} to ${r(o.week[1])}</li><li>Next month: likely ${r(o.month[0])} to ${r(o.month[1])}</li>` : ""}
-      ${o.up_to ? `<li>Can go up to ${r(o.up_to[0])} (${esc(o.up_to[1])}, ${o.up_to[2] > 0 ? "+" : ""}${o.up_to[2]}%)</li>` : ""}
-      ${o.watch ? `<li>Careful below ${r(o.watch[0])} (${o.watch[1]}%): under this the trend is getting weak</li>` : ""}
-      ${aiLine ? `<li>${aiLine}</li>` : ""}
-    </ul>
-    ${ch ? `<div style="margin-top:8px"><b>📚 Chart check</b> <span class="muted">(${esc(ch.trend)} trend${ch.support ? `, support ${r(ch.support)}` : ""}${ch.resistance ? `, resistance ${r(ch.resistance)}` : ""})</span></div>
-    <ul>${ch.checks.map((x) => `<li>${x.ok ? "✅" : "⚠️"} ${esc(x.text)}</li>`).join("")}</ul>` : ""}
+  const sc = a.sell_check;
+  // what to do, in one line
+  let word = a.verdict, todo;
+  if (a.held) {
+    if (a.verdict === "SELL" && sc && sc.profitable) { word = "SELL"; todo = `Book the profit: about ${r(sc.net)} after charges and tax.`; }
+    else if (sc && a.verdict === "HOLD" && a.personal && a.personal.includes("loss")) { word = "WAIT"; todo = `Weak, but don't sell at a loss. Break-even is ${r(sc.breakeven)}.`; }
+    else { todo = (a.verdict === "BUY" ? "Keep holding. Fine to add on dips." : "Keep holding.") + (sc ? (sc.profitable ? ` Profit if sold now: ${r(sc.net)}.` : ` Break-even after charges: ${r(sc.breakeven)}.`) : ""); }
+  } else {
+    todo = { BUY: "Looks like a good time to buy.", HOLD: "Wait. Not a clear buy right now.", SELL: "Avoid buying now." }[a.verdict];
+  }
+  const facts = [];
+  if (o.week) facts.push(`📅 Next week: ${r(o.week[0])} to ${r(o.week[1])}`);
+  if (a.target) facts.push(`🎯 Target: ${r(a.target)} (${pct(a.target, price) >= 0 ? "+" : ""}${pct(a.target, price).toFixed(0)}%)`);
+  if (a.stop) facts.push(`🛑 Stop loss: ${r(a.stop)} (${pct(a.stop, price).toFixed(0)}%)`);
+  if (ch) { const bad = ch.checks.find((x) => !x.ok); facts.push(`📚 Chart: ${esc(ch.trend)} trend · ${bad ? "⚠️ " + esc(bad.text) : "✅ fits this advice"}`); }
+  if (ai.team && ai.call_prob != null) facts.push(`🤖 AI team: ${Math.round(ai.call_prob * 100)}% chance it's higher in ${ai.horizon || 5} days (${ai.weight >= 0.99 ? "counts fully" : ai.weight > 0 ? "counts a little" : "just for info"})`);
+  const btns = [];
+  const plan = state?.plans?.[sym] || {};
+  if (a.held) {
+    if (a.stop) btns.push(plan.sl && Math.abs(plan.sl - a.stop) < 0.5 ? `<button class="btn ghost" disabled>✓ Stop set ${r(plan.sl)}</button>` : `<button class="btn" data-setlvl="${esc(sym)}" data-kind="sl" data-val="${a.stop}">🛑 Set stop ${r(a.stop)}</button>`);
+    if (a.target) btns.push(plan.target && Math.abs(plan.target - a.target) < 0.5 ? `<button class="btn ghost" disabled>✓ Target set ${r(plan.target)}</button>` : `<button class="btn" data-setlvl="${esc(sym)}" data-kind="target" data-val="${a.target}">🎯 Set target ${r(a.target)}</button>`);
+  } else if (o.week && o.week[0] < price) {
+    btns.push(`<button class="btn" data-setlvl="${esc(sym)}" data-kind="buy" data-val="${o.week[0]}">🛒 Alert me at ${r(o.week[0])}</button>`);
+  }
+  btns.push(`<button class="btn ghost" data-advice="${esc(sym)}">🔄 Check again</button>`);
+  const simple = `<div><span class="verdict ${word === "WAIT" ? "HOLD" : esc(word)}">${word === "WAIT" ? "WAIT" : esc(word)}</span><span class="muted">${esc(a.confidence)} confidence</span></div>
+    <div class="todo">👉 ${esc(todo)}</div>
+    <ul class="facts">${facts.map((f) => `<li>${f}</li>`).join("")}</ul>
+    <div class="abtns">${btns.join("")}</div>
     <details style="margin-top:8px"><summary style="cursor:pointer"><b>Why? Show the reasoning</b></summary>`;
   return simple + `
     <ul>${(a.why || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+    ${ch ? `<div style="margin-top:10px"><b>📚 Chart check</b> <span class="muted">(price chart up to ${esc(ch.as_of)}, with sources)</span></div>
+    <ul>${ch.checks.map((x) => `<li>${x.ok ? "✅" : "⚠️"} ${esc(x.text)}</li>`).join("")}
+    ${ch.facts.map((f) => `<li>${esc(f.text)} <span class="muted">(${esc(f.source)})</span></li>`).join("")}</ul>` : ""}
     ${c ? `<div style="margin-top:10px"><b>Claude's view: ${esc(c.verdict)}</b> <span class="muted">(${esc(c.confidence)} confidence)</span></div>
       <div style="margin-top:4px">${esc(c.summary)}</div>
       <ul>${(c.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
       ${(c.risks || []).length ? `<div class="muted">Risks: ${esc(c.risks.join("; "))}</div>` : ""}` : ""}
     <div style="margin-top:10px"><b>AI price models</b></div>
     <ul>${(a.ai_lines || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
-    ${ch ? `<div style="margin-top:10px"><b>Chart facts</b> <span class="muted">(price chart up to ${esc(ch.as_of)}, with sources)</span></div>
-    <ul>${ch.facts.map((f) => `<li>${esc(f.text)} <span class="muted">(${esc(f.source)})</span></li>`).join("")}</ul>` : ""}
     <div style="margin-top:10px"><b>The data</b></div>
-    <ul>${a.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
-    ${a.headlines.length ? `<ul>${a.headlines.map((h) => `<li>${h.tone > 0 ? "➕" : h.tone < 0 ? "➖" : "▫️"} <a href="${esc(h.link)}" target="_blank" rel="noopener">${esc(h.title)}</a></li>`).join("")}</ul>` : ""}
+    <ul>${(a.reasons || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul>
+    ${(a.headlines || []).length ? `<ul>${a.headlines.map((h) => `<li>${h.tone > 0 ? "➕" : h.tone < 0 ? "➖" : "▫️"} <a href="${esc(h.link)}" target="_blank" rel="noopener">${esc(h.title)}</a></li>`).join("")}</ul>` : ""}
     <div class="muted">Price ranges come from how much this stock usually moves; about 2 times out of 3 the price stays inside.</div>
     </details>
     <div class="fine">Not financial advice.</div>`;
 }
+
+// ---------------- picks, scorecard and practice ----------------
+async function loadPicks() {
+  let p;
+  try { p = await api("/api/picks"); } catch { $("picks").innerHTML = `<div class="empty">Couldn't load picks.</div>`; return; }
+  const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
+  if (!p.ready) { $("picks").innerHTML = `<div class="empty">Today's picks arrive at 8:45 AM on trading days (also on Telegram: /picks).</div>`; return; }
+  $("picks").innerHTML = p.buys.length ? p.buys.map((w) => `<div class="pick" data-sym="${esc(w.symbol)}">
+      <div><b>${esc(w.label)}</b> ${r(w.price)} <span class="pill up">${(w.r5 * 100).toFixed(1)}% in 5 days</span></div>
+      <div class="muted" style="font-size:12.5px">Next week ${r(w.lo)} to ${r(w.hi)} · stop ${r(w.stop)}${w.resistance ? ` · resistance ${r(w.resistance)}` : ""}${w.ai != null ? ` · AI ${Math.round(w.ai * 100)}% up` : ""}</div></div>`).join("")
+    + `<div class="fine">Checked ${p.checked} stocks. Tap one for its full advice.</div>`
+    : `<div class="empty">No stock passed every 5-day check today. Waiting is fine on days like this.</div>`;
+}
+async function loadScore() {
+  let s;
+  try { s = await api("/api/scorecard"); } catch { $("score").innerHTML = `<div class="empty">Couldn't load.</div>`; return; }
+  const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+  const t = s.totals || {};
+  const word = { BUY: "BUY", HOLD: "HOLD", SELL: "SELL", KEEP: "DON'T SELL" };
+  let h = t.all ? `<div class="todo">${t.right} of ${t.all} right (${Math.round(t.right / t.all * 100)}%)</div>
+      <ul class="facts">${s.recent.slice(0, 6).map((e) => `<li>${e.ok ? "✅" : "❌"} ${esc(e.sym.replace(/\.(NS|BO)$/, ""))} ${word[e.kind]} at ${r(e.price)} → ${r(e.now)} (${e.result > 0 ? "+" : ""}${(e.result * 100).toFixed(1)}%)</li>`).join("")}</ul>`
+    : `<div class="muted">Each piece of advice is checked a week later against the real price. ${s.pending ? s.pending + " waiting to be checked." : "Ask for advice on a stock to start."}</div>`;
+  const pr = s.practice || {};
+  h += `<h2 style="margin-top:14px">🎮 Practice with pretend money</h2>`;
+  if (pr.on) {
+    h += `<div class="todo ${pr.pnl >= 0 ? "up" : "down"}">${r(pr.value)} (${pr.pct >= 0 ? "+" : ""}${pr.pct.toFixed(1)}%)</div>
+      <div class="muted">${pr.open} open · ${pr.closed} closed${pr.closed ? `, ${pr.wins} made money` : ""}</div>
+      <ul class="facts">${Object.entries(pr.open_list || {}).map(([sym, x]) => `<li>${esc(sym.replace(/\.(NS|BO)$/, ""))} ${x.qty} at ${r(x.price)} · stop ${r(x.stop)} · sell at ${r(x.target)}</li>`).join("")}
+      ${(pr.closed_list || []).map((c) => `<li>${c.pnl > 0 ? "🟢" : "🔴"} ${esc(c.sym.replace(/\.(NS|BO)$/, ""))} ${r(c.buy)} → ${r(c.sell)}: ${c.pnl >= 0 ? "+" : "−"}${r(Math.abs(c.pnl))} (${esc(c.reason)})</li>`).join("")}</ul>
+      <div class="abtns"><button class="btn ghost" data-practice="reset">♻️ Start again</button><button class="btn ghost" data-practice="off">⏹ Stop</button></div>`;
+  } else {
+    h += `<div class="muted">Follows the morning picks with ₹1,00,000 of pretend money, with the same stop losses, and broker charges taken off. Nothing real is bought or sold.</div>
+      <div class="abtns"><button class="btn" data-practice="on">▶️ Start practice</button></div>`;
+  }
+  $("score").innerHTML = h;
+}
+
 async function loadAdvice(sym) {
   adviceCache[sym] = "loading"; renderDetail();
   try { adviceCache[sym] = await api("/api/advice/" + encodeURIComponent(sym)); }
@@ -556,7 +652,17 @@ document.addEventListener("click", (e) => { if (!e.target.closest(".search")) $(
 // ---------------- actions ----------------
 document.addEventListener("click", async (e) => {
   const adv = e.target.closest("[data-advice]");
-  if (adv) return loadAdvice(adv.dataset.advice);
+  if (adv) { e.preventDefault(); return loadAdvice(adv.dataset.advice); }
+  const sl = e.target.closest("[data-setlvl]");
+  if (sl) { const b = $("banner");
+    try { const r = await api("/api/plans", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbol: sl.dataset.setlvl, kind: sl.dataset.kind, value: sl.dataset.val }) });
+      b.style.display = "block"; b.style.background = ""; b.textContent = "Saved: you'll get a Telegram message at ₹" + fmt(r.level, 0) + ".";
+      if (state) { state.plans = state.plans || {}; state.plans[sl.dataset.setlvl] = { ...(state.plans[sl.dataset.setlvl] || {}), [sl.dataset.kind]: +sl.dataset.val }; renderDetail(); }
+    } catch (err) { b.style.display = "block"; b.textContent = "Couldn't save: " + err.message; }
+    setTimeout(() => b.style.display = "none", 4000); return; }
+  const pz = e.target.closest("[data-practice]");
+  if (pz) { await api("/api/practice/" + pz.dataset.practice, { method: "POST" }).catch(() => {}); return loadScore(); }
   const pb = e.target.closest("[data-plan]");
   if (pb) { const f = $("plan-form"); f.elements.symbol.value = pb.dataset.plan.replace(/\.NS$/, ""); f.elements.kind.value = pb.dataset.kind; f.elements.value.value = ""; f.elements.value.focus(); f.scrollIntoView({ behavior: "smooth", block: "center" }); return; }
   const dp = e.target.closest("[data-del-plan]");
@@ -627,7 +733,10 @@ function startDemo() {
     if (u.pathname.startsWith("/api/chart/")) { const s = norm(seg); if (!series[s]) { let p = Q[s].prev_close; series[s] = Array.from({ length: 70 }, (_, i) => [0, p *= 1 + (Math.random() - 0.5) * 0.004]); } return series[s]; }
     if (u.pathname === "/api/search") { const v = u.searchParams.get("q").toLowerCase(); return Object.keys(B).filter((s) => !s.startsWith("^") && (s.toLowerCase().includes(v) || B[s][0].toLowerCase().includes(v))).map((s) => ({ symbol: s, name: B[s][0], exchange: "NSE" })); }
     if (u.pathname.startsWith("/api/advice/")) { const s = norm(seg); const v = ["BUY", "HOLD", "HOLD", "SELL"][Math.floor(Math.random() * 4)];
-      return { symbol: s, verdict: v, confidence: "medium", score: v === "BUY" ? 3.5 : v === "SELL" ? -2.5 : 1, personal: holdings[s] ? "You're " + ((Q[s].price / holdings[s].avg - 1) * 100).toFixed(1) + "% on this (demo)." : null,
+      const pp = Q[s].price;
+      return { symbol: s, verdict: v, confidence: "medium", held: !!holdings[s], stop: +(pp * 0.955).toFixed(2), target: +(pp * 1.08).toFixed(2),
+        outlook: { week: [pp * 0.97, pp * 1.03] }, chart: { trend: "up", as_of: "today", checks: [{ ok: false, text: "To reach " + Math.round(pp * 1.08) + " it first has to get past resistance near " + Math.round(pp * 1.04) }], facts: [{ text: "Support near ₹" + Math.round(pp * 0.96), source: "chart turning points (demo)" }] },
+        ai: { team: true, call_prob: 0.56, horizon: 5, weight: 0.4 }, why: ["Analysts: +1", "Price trend: +0.5"], score: v === "BUY" ? 3.5 : v === "SELL" ? -2.5 : 1, personal: holdings[s] ? "You're " + ((Q[s].price / holdings[s].avg - 1) * 100).toFixed(1) + "% on this (demo)." : null,
         reasons: ["Analysts (24): Buy on average (2.1 on a 1 to 5 scale)", "Average target ₹" + Math.round(Q[s].price * 1.12).toLocaleString("en-IN") + ", +12.0% from here", "Price is above its 50-day average", "RSI 58: neutral", "News last few days: 3 positive, 1 negative, 4 neutral"],
         headlines: [{ title: (Q[s]?.name || s) + " brokerage raises target price", link: "#", tone: 1 }] }; }
     if (u.pathname === "/api/news") { const sel = u.searchParams.get("symbol"); const syms = sel ? [norm(sel)] : Object.keys(holdings);
@@ -650,17 +759,26 @@ function startDemo() {
     if (u.pathname.startsWith("/api/takehome/")) { const s = norm(seg), h = holdings[s], p = Q[s].price, value = h.qty * p, gross = value - h.qty * h.avg;
       const ch = { total: Math.round(value * 0.001) + value * 0.00004 + 15.34, source: "estimate" }, tax = Math.max(0, gross - ch.total) * 0.208;
       return { qty: h.qty, value, gross, charges: ch, tax, net: gross - ch.total - tax, cash: value - ch.total, broker_name: "Zerodha" }; }
+    if (u.pathname === "/api/picks") return { ready: true, day: "demo", checked: 62, buys: [
+        { symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, r5: 0.037, up_days: 4, stop: Q["ICICIBANK.NS"].price * 0.965, lo: Q["ICICIBANK.NS"].price * 0.97, hi: Q["ICICIBANK.NS"].price * 1.035, ai: 0.56, trend: "up", support: Q["ICICIBANK.NS"].price * 0.95 },
+        { symbol: "BHARTIARTL.NS", label: "BHARTIARTL", price: Q["BHARTIARTL.NS"].price, r5: 0.021, up_days: 3, stop: Q["BHARTIARTL.NS"].price * 0.96, lo: Q["BHARTIARTL.NS"].price * 0.975, hi: Q["BHARTIARTL.NS"].price * 1.03, ai: 0.53, trend: "up", resistance: Q["BHARTIARTL.NS"].price * 1.02 }] };
+    if (u.pathname === "/api/scorecard") return { totals: { all: 12, right: 8 }, pending: 4, recent: [
+        { sym: "INFY.NS", kind: "HOLD", price: 1580, now: 1610, result: 0.019, ok: true }, { sym: "ITC.NS", kind: "BUY", price: 478, now: 470, result: -0.017, ok: false },
+        { sym: "RELIANCE.NS", kind: "BUY", price: 1255, now: 1290, result: 0.028, ok: true }],
+      practice: { on: true, value: 101840, pnl: 1840, pct: 1.84, open: 2, closed: 5, wins: 3, open_list: { "ICICIBANK.NS": { qty: 7, price: 1290, stop: 1250, target: 1340 } },
+        closed_list: [{ sym: "SBIN.NS", buy: 798, sell: 826, pnl: 312, reason: "target reached" }, { sym: "ITC.NS", buy: 481, sell: 466, pnl: -330, reason: "stop loss" }] } };
+    if (u.pathname.startsWith("/api/practice/")) return { ok: true };
     if (u.pathname.startsWith("/api/watchlist/")) { const s = norm(seg); if (m === "POST") { if (!Q[s]) mk(s); if (!watchlist.includes(s)) watchlist.push(s); } else { const i = watchlist.indexOf(s); if (i >= 0) watchlist.splice(i, 1); } tick(); return { ok: true }; }
     return {};
   } };
   const b = $("banner"); b.style.display = "block";
   b.innerHTML = "<b>Demo preview:</b> these are simulated prices and holdings. Run the StockPulse app on your computer to see your real portfolio with live NSE/BSE prices.";
-  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); select("RELIANCE.NS");
+  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadScore(); select("RELIANCE.NS");
 }
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); setInterval(loadJourney, 300000); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
 </script>
 </body>
 </html>

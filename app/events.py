@@ -95,9 +95,24 @@ def apply_splits(store, sym: str, ev: dict) -> list[str]:
         d["lots"][sym] = lots
         store._sync_holding(sym)
         done.append(ts)
+        # stop loss, target and buy-at levels move with the price
+        p = (d.get("plans") or {}).get(sym)
+        if p:
+            for k in ("sl", "target", "buy", "trail_high"):
+                if p.get(k):
+                    p[k] = round(p[k] / ratio, 2)
+        # advice given before the split is compared at the new share size
+        for e in d.get("advice_log", []):
+            if e["sym"] == sym and "result" not in e and datetime.strptime(e["day"], "%Y-%m-%d").replace(tzinfo=IST).timestamp() < ts:
+                e["price"] = round(e["price"] / ratio, 2)
+        t = ((d.get("practice") or {}).get("open") or {}).get(sym)
+        if t:
+            t.update(qty=int(t["qty"] * ratio), price=round(t["price"] / ratio, 2),
+                     stop=round(t["stop"] / ratio, 2), target=round(t["target"] / ratio, 2))
         h = store.holdings[sym]
         msgs.append(f"✂️ <b>{sym.removesuffix('.NS').removesuffix('.BO')}</b>: {bonus_word(num, den)} on {day(ts)}. "
-                    f"Updated your holding to {h['qty']:g} shares at ₹{h['avg']:,.2f} each (same total value).")
+                    f"Updated your holding to {h['qty']:g} shares at ₹{h['avg']:,.2f} each (same total value)"
+                    + (", and your stop loss / target to match." if p else "."))
     if msgs:
         store.save()
     return msgs

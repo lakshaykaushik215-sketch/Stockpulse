@@ -304,3 +304,15 @@ def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: 
         out.append(f"{label}: {pts(v)}{note}")
     out.append(f"Total {score:+.1f} → {verdict} (BUY at +3 or more, SELL at -2 or less, HOLD in between)")
     return out
+
+
+def suggested_levels(a: dict, price: float) -> tuple[float | None, float | None]:
+    """(stop loss, target) to suggest: stop just under chart support (or the recent low), target the
+    nearest real level above (52-week high or analysts' target)."""
+    o = a.get("outlook") or {}
+    ch = a.get("chart") or {}
+    stop = ch.get("stop") if ch.get("stop") and price * 0.88 <= ch["stop"] < price else None
+    if not stop and o.get("watch") and price * 0.85 <= o["watch"][0] < price:
+        stop = o["watch"][0]
+    target = o["up_to"][0] if o.get("up_to") and o["up_to"][0] > price else None
+    return stop, target

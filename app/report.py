@@ -132,6 +132,7 @@ th:first-child, td:first-child {{ text-align:left }} th {{ color:var(--muted); f
 {kpi("Whole journey", _r(t['total'], True), (_p(t['total_pct']) + ' on ' + _r(t['invested_ever']) + ' put in') if t['total_pct'] is not None else '', _cls(t['total']))}
 {kpi("Booked (sold)", _r(t['realised'], True), f"{t['sells']} sells" + (f", {t['win_rate']}% won" if t['win_rate'] is not None else ''), _cls(t['realised']))}
 {kpi("Not sold yet", _r(t['unrealised'], True), f"{len(j['held'])} stocks worth {_r(t['value_now'])}", _cls(t['unrealised']))}
+{kpi("Dividends", _r(t['dividends'], True), 'last 2 years', _cls(t['dividends'])) if t.get('dividends') else ''}
 {kpi("Yearly return", _p(t['yearly_return']) if t['yearly_return'] is not None else '—', 'like an interest rate' if t['yearly_return'] is not None else 'needs buy dates for every share')}
 {kpi("Best sell", (e(display_symbol(best['symbol'])) + ' ' + _r(best['profit'], True)) if best else '—', _p(best['pct']) if best else '', 'up' if best else '')}
 {kpi("Worst sell", (e(display_symbol(worst['symbol'])) + ' ' + _r(worst['profit'], True)) if worst else '—', _p(worst['pct']) if worst else '', _cls(worst['profit']) if worst else '')}

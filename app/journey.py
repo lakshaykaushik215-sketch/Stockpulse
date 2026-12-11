@@ -36,7 +36,31 @@ def xirr(flows: list[tuple[date, float]]) -> float | None:
     return round((lo + hi) / 2 * 100, 1)
 
 
-def build(store, quotes: dict, today: str | None = None) -> dict:
+def dividends(store, divs: dict) -> dict:
+    """Dividends received, from each stock's ex-dividend dates and the shares owned on those days
+    (buys with a date for shares held now, and sells with buy and sell dates). {sym: amount}"""
+    from datetime import datetime, timedelta, timezone
+    ist = timezone(timedelta(hours=5, minutes=30))
+    out = {}
+    for sym, items in (divs or {}).items():
+        tot = 0.0
+        for ts, amt in items or []:
+            if not amt:
+                continue
+            d = datetime.fromtimestamp(ts, ist).date()
+            qty = sum(l["qty"] for l in store.lots(sym) if _d(l.get("date")) and _d(l["date"]) < d) \
+                if sym in store.holdings else 0
+            for t in store.data.get("trades", []):
+                if t["symbol"] == sym and _d(t.get("buy_date")) and _d(t.get("date")) \
+                        and _d(t["buy_date"]) < d <= _d(t["date"]):
+                    qty += t["qty"]
+            tot += qty * amt
+        if tot:
+            out[sym] = round(tot, 2)
+    return out
+
+
+def build(store, quotes: dict, today: str | None = None, divs: dict | None = None) -> dict:
     today = today or tax.today()
     td = _d(today)
     # ---- sold (realised)
@@ -172,13 +196,20 @@ def build(store, quotes: dict, today: str | None = None) -> dict:
         if best["pct"] is not None:
             tips.append(f"Best stock you hold: {best['symbol'].rsplit('.', 1)[0]} ({best['pct']:+.0f}%). "
                         f"Weakest: {worst['symbol'].rsplit('.', 1)[0]} ({worst['pct']:+.0f}%).")
+    dv = dividends(store, divs) if divs else {}
+    div_total = round(sum(dv.values()), 2)
+    if div_total:
+        top = max(dv, key=dv.get)
+        tips.append(f"Dividends added about {_r(div_total)} (last 2 years, from ex-dividend dates), most from "
+                    f"{top.rsplit('.', 1)[0]} ({_r(dv[top])}). This is counted in your total profit.")
     invested_ever = sum(r["cost"] for r in sold) + cost_now
-    total = realised + unreal
+    total = realised + unreal + div_total
     meta = store.data.get("journey_meta") or {}
     return {
         "meta": meta, "today": today,
         "held": held, "sold": sold, "per_stock": per_stock, "years": years, "timeline": months,
         "totals": {"realised": round(realised, 2), "unrealised": round(unreal, 2), "total": round(total, 2),
+                   "dividends": div_total, "dividends_by_stock": dv,
                    "invested_now": round(cost_now, 2), "value_now": round(value_now, 2),
                    "invested_ever": round(invested_ever, 2),
                    "total_pct": round(total / invested_ever * 100, 1) if invested_ever else None,
@@ -193,3 +224,15 @@ def build(store, quotes: dict, today: str | None = None) -> dict:
 
 def _r(x: float) -> str:
     return f"₹{x:,.0f}" if abs(x) >= 100 else f"₹{x:,.1f}"
+
+
+async def dividend_data(source, store) -> dict:
+    """Ex-dividend dates and amounts for stocks held now and sold (from the events feed)."""
+    from . import events
+    syms = [x for x in dict.fromkeys(list(store.holdings) + [t["symbol"] for t in store.data.get("trades", [])[-80:]])
+            if x.endswith((".NS", ".BO"))]
+    try:
+        evs = await events.many(source, syms[:40])
+    except Exception:  # noqa: BLE001
+        return {}
+    return {s: ev.get("dividends") or [] for s, ev in evs.items()}

@@ -108,7 +108,7 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "health": engine.health(),
                 "quotes": quotes, "portfolio": portfolio_summary(store, engine.quotes),
                 "watchlist": store.watchlist, "indices": list(config.INDICES),
-                "plans": store.data.get("plans") or {}}
+                "plans": store.data.get("plans") or {}, "advice": store.data.get("advice_state") or {}}
 
     @app.get("/")
     async def index():
@@ -142,6 +142,9 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
             raise HTTPException(404, "Symbol not found")
         a = await analyse(engine.source, q, store.holdings.get(sym), deep=True)
         out = {k: v for k, v in a.items() if k != "rsi"}
+        from .analysis import suggested_levels
+        out["stop"], out["target"] = suggested_levels(a, q.price)
+        out["held"] = sym in store.holdings
         if sym in store.holdings:
             from . import charges
             pool_ = getattr(engine, "brokers", None)
@@ -159,6 +162,56 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                     out["personal"] = ((a.get("personal") or "") + (f" Real profit if sold now: ₹{chk['net']:,.0f}." if chk["profitable"]
                                        else f" Break-even after charges: ₹{chk['breakeven']:,.0f}.")).strip()
         return out
+
+    @app.get("/api/scorecard")
+    async def api_scorecard():
+        from . import tracker
+        d = store.data
+        judged = [e for e in d.get("advice_log", []) if "result" in e][-12:][::-1]
+        pending = sum(1 for e in d.get("advice_log", []) if "result" not in e)
+        pr = d.get("practice") or {}
+        prices = {s: engine.quotes[s].price for s in pr.get("open", {}) if s in engine.quotes}
+        return {"totals": tracker.totals(d), "recent": judged, "pending": pending,
+                "practice": (tracker.summary(pr, prices) | {"on": True, "open_list": pr.get("open", {}),
+                                                            "closed_list": pr.get("closed", [])[-8:][::-1],
+                                                            "start": pr.get("start")}) if pr.get("on") else {"on": False}}
+
+    @app.post("/api/practice/{action}")
+    async def api_practice(action: str):
+        from . import tracker
+        pr = tracker.practice(store.data)
+        if action in ("on", "reset") and (action == "reset" or not pr.get("on")):
+            tracker.start(store.data)
+        elif action == "off":
+            pr["on"] = False
+        else:
+            raise HTTPException(400, "on, off or reset")
+        store.save()
+        return {"ok": True}
+
+    @app.get("/api/picks")
+    async def api_picks():
+        from . import picks
+        pk = picks._today_picks
+        if pk.get("day") != picks._today():
+            return {"ready": False}
+        out = []
+        for w in pk.get("buys", []):
+            p = picks.plan(w)
+            cc = w.get("chart") or {}
+            out.append({"symbol": w["symbol"], "label": display_symbol(w["symbol"]), "price": w["price"],
+                        "r5": w["r5"], "up_days": w["up_days"], "stop": p["stop"], "lo": p["lo"], "hi": p["hi"],
+                        "ai": (w.get("ai") or {}).get("calib_up"), "trend": cc.get("trend"),
+                        "resistance": cc.get("resistance"), "support": cc.get("support")})
+        return {"ready": True, "day": pk["day"], "checked": pk.get("checked"), "buys": out}
+
+    @app.get("/api/export.xlsx")
+    async def api_export():
+        from fastapi import Response
+        from . import export
+        body = export.xlsx(store, engine.quotes)
+        return Response(body, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                        headers={"Content-Disposition": f'attachment; filename="stockpulse-{time.strftime("%Y-%m-%d")}.xlsx"'})
 
     @app.get("/api/news")
     async def api_news(symbol: str | None = None):
@@ -204,7 +257,8 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 except Exception:  # noqa: BLE001
                     pass
         await asyncio.gather(*(one(x) for x in sold if x not in engine.quotes))
-        return journey.build(store, engine.quotes)
+        divs = await journey.dividend_data(engine.source, store)
+        return journey.build(store, engine.quotes, divs=divs)
 
     @app.get("/api/journey")
     async def api_journey():

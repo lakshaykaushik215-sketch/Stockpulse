@@ -149,9 +149,9 @@ def check(days: list, price: float, verdict: str | None = None, outlook: dict | 
         checks.append({"ok": True, "text": f"No resistance on the chart before {_r(target[0])}"})
     # the AI team's own expected move (what the three models' calls returned on past tests)
     if ai and ai.get("calib_ret") is not None and ai.get("horizon"):
-        aim = price * (1 + ai["calib_ret"])
+        aim = price * (1 + ai["calib_ret"] / 100)           # calib_ret is in percent
         hz = ai["horizon"]
-        facts.append({"text": f"AI team (RNN+LSTM+GRU) expects about {ai['calib_ret'] * 100:+.1f}% in {hz} trading days, "
+        facts.append({"text": f"AI team (RNN+LSTM+GRU) expects about {ai['calib_ret']:+.1f}% in {hz} trading days, "
                               f"so around {_r(aim)}",
                       "source": "average result of the same kind of call on past test data"})
         if aim > price and block and block[0] < aim:
