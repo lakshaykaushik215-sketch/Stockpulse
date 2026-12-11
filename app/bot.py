@@ -161,6 +161,8 @@ class Bot:
         self._backup_text: dict[str, str] = {}
         self._backup_dirty: set[str] = set()
         self.convo: dict[int, dict] = {}          # chat -> in-progress /connect answers
+        self._pa_order: dict = {}                 # user -> stock order of their last advice list
+        self._pa_group: dict = {}                 # user -> {stock: sell / grow / loss}
         self.username = ""
         self.brokers = engine.brokers             # everyone's own broker accounts (BrokerPool)
         if self.brokers:
@@ -912,7 +914,8 @@ class Bot:
                                             "(/import) to get a view on all of them.")
         await self.send(chat_id, f"🔎 Checking {len(self.store.holdings)} stocks, this takes a moment…")
         text = await self.portfolio_advice("💡 Advice on your stocks")
-        await self.send(chat_id, text, buttons=self.advice_list_buttons(list(self.store.holdings)))
+        await self.send(chat_id, text, buttons=self.advice_list_buttons(
+            self._pa_order.get(self.store.uid) or list(self.store.holdings)))
 
     async def c_why(self, chat_id, args):
         """The full technical reasoning behind /advice."""
@@ -2247,8 +2250,13 @@ class Bot:
     def advice_list_buttons(self, syms: list[str], cols: int = 2, limit: int = 16) -> list:
         """One button per stock, showing its latest advice, e.g. "🟢 INFY · BUY"."""
         labels = self.store.data.get("advice_state") or {}
+        grp = self._pa_group.get(self.store.uid) or {}
+        tags = {"sell": "🔴 {} · SELL", "grow": "🟢 {} · PROFIT", "loss": "🟠 {} · LOSS"}
         out = []
         for x in syms[:limit]:
+            if grp.get(x) in tags:
+                out.append((tags[grp[x]].format(display_symbol(x))[:30], f"/advice {x}"))
+                continue
             lab = labels.get(x)
             word = ""
             if lab:
@@ -2283,26 +2291,53 @@ class Bot:
         lines = [f"<b>{title}</b>"]
         changes = []
         last = self.store.data.setdefault("last_verdicts", {})
+        groups = {"sell": [], "grow": [], "loss": [], "na": []}
         for a in results:
-            q = self.engine.quotes.get(a["symbol"])
-            chk = await self.sell_check(a["symbol"], q.price) if q else None
+            sym = a["symbol"]
+            q = self.engine.quotes.get(sym)
+            chk = await self.sell_check(sym, q.price) if q else None
             label, _ = self.holder_action(a, chk, q.price if q else 0)
-            self.store.data.setdefault("advice_state", {})[a["symbol"]] = label
+            self.store.data.setdefault("advice_state", {})[sym] = label
             if q:
-                self._log_advice(a["symbol"], label, q.price)
-            money = ""
-            if chk:
-                money = (f"\n      profit if sold now {rupees(chk['net'])}" if chk["profitable"]
-                         else f"\n      not in profit yet (break-even {rupees(chk['breakeven'])})")
-            lines.append(f"{label}\n      <b>{display_symbol(a['symbol'])}</b>" + (f" {rupees(q.price)}" if q else "") + money)
+                self._log_advice(sym, label, q.price)
+            name = f"<b>{display_symbol(sym)}</b>" + (f" {rupees(q.price)}" if q else "")
+            if not chk or not q:
+                groups["na"].append((sym, f"• {name}: {label}"))
+            elif chk["profitable"] and a["verdict"] == "SELL":
+                groups["sell"].append((sym, f"• {name}: profit {rupees(chk['net'])} after charges and tax"))
+            elif chk["profitable"]:
+                stop, target = self.suggested_levels(a, q.price)
+                more = ""
+                if target:
+                    more = (f"\n    could reach {rupees(target)} ({(target / q.price - 1) * 100:+.0f}%), "
+                            f"about {rupees(chk['qty'] * (target - q.price))} more before tax")
+                guard = f"\n    protect it: stop loss {rupees(stop)}" if stop else ""
+                groups["grow"].append((sym, f"• {name}: profit now {rupees(chk['net'])}{more}{guard}"))
+            else:
+                weak = a["verdict"] == "SELL"
+                groups["loss"].append((sym, f"• {name}: loss {rupees(-chk['net'])} if sold now · break-even "
+                                            f"{rupees(chk['breakeven'])}" + (" · weak, set a stop loss" if weak else " · hold")))
             act = label.split(" ", 1)[1] if " " in label else label
-            if last.get(a["symbol"]) and last[a["symbol"]] != act:
-                changes.append(f"{display_symbol(a['symbol'])}: {last[a['symbol']]} → {act}")
-            last[a["symbol"]] = act
+            if last.get(sym) and last[sym] != act:
+                changes.append(f"{display_symbol(sym)}: {last[sym]} → {act}")
+            last[sym] = act
         self.store.save()
+        heads = {"sell": "🔴 SELL NOW: in profit and signals are weak",
+                 "grow": "🟢 IN PROFIT, BUT CAN GO HIGHER: you can sell, but holding may pay more",
+                 "loss": "🟠 SELLING NOW = A LOSS: don't sell yet",
+                 "na": "⚪ No price right now"}
+        order = []
+        for k in ("sell", "grow", "loss", "na"):
+            if groups[k]:
+                lines.append(f"\n<b>{heads[k]}</b> ({len(groups[k])})")
+                lines += [t for _, t in groups[k]]
+                order += [x for x, _ in groups[k]]
+        self._pa_order[self.store.uid] = order
+        self._pa_group[self.store.uid] = {x: k for k in groups for x, _ in groups[k]}
         if changes:
             lines.append("\n<b>Changed since last check:</b> " + ", ".join(changes))
-        lines.append("\n<i>Tap a stock below for its stop loss, target and the reasons. Not financial advice.</i>")
+        lines.append("\n<i>Profit and loss are after your broker's charges and tax. Tap a stock for its stop loss, "
+                     "target and reasons. Not financial advice.</i>")
         return "\n".join(lines)
 
     async def c_brief(self, chat_id, args):
