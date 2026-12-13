@@ -49,8 +49,17 @@ def _rsi(vals, n=14):
     return 100 - 100 / (1 + rs)
 
 
-def news_mood(items: list[dict]) -> tuple[float, list[dict]]:
-    """Return (score -1..1, headlines with their tone)."""
+def news_mood(items: list[dict], sym: str | None = None, name: str = "") -> tuple[float, list[dict]]:
+    """Return (score -1..1, headlines with their tone). With a symbol, only headlines really about
+    that company count, and business events (results, orders, regulator…) weigh more than price words."""
+    if sym:
+        from . import newsfilter
+        kept, _ = newsfilter.filter_items(items, sym, name)
+        scored = [it | {"tone": it["effect"]} for it in kept]
+        if not scored:
+            return 0.0, []
+        w = [min(3.0, max(0.5, it["strength"])) if it["effect"] else 0.5 for it in scored]
+        return sum(it["tone"] * x for it, x in zip(scored, w)) / sum(w), scored
     scored = []
     for it in items:
         t = " " + it["title"].lower() + " "
@@ -127,12 +136,13 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
         reasons.append(f"52-week range ₹{lo:,.0f} to ₹{hi:,.0f} (now {pos:.0f}% of the way up)")
 
     # 3. News mood
-    mood, scored = news_mood(base["news"])
+    mood, scored = news_mood(base["news"], sym, quote.name)
     if scored:
         parts["news"] = 1 if mood > 0.25 else -1 if mood < -0.25 else 0
         good = sum(1 for s in scored if s["tone"] > 0)
         bad = sum(1 for s in scored if s["tone"] < 0)
-        reasons.append(f"News last few days: {good} positive, {bad} negative, {len(scored) - good - bad} neutral")
+        reasons.append(f"News last few days (only headlines about this company): {good} good, {bad} bad, "
+                       f"{len(scored) - good - bad} just information")
 
     def to_verdict(sc):
         return "BUY" if sc >= 3 else "SELL" if sc <= -2 else "HOLD"

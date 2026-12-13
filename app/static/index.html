@@ -625,7 +625,7 @@ async function loadNews() {
   const path = newsMode === "sel" && selected ? "/api/news?symbol=" + encodeURIComponent(selected) : "/api/news";
   try {
     const items = await api(path);
-    $("news").innerHTML = items.length ? items.map((n) => `<li><span class="tag">${esc(n.label)}</span><a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}</a><div class="meta">${esc(n.source)} · ${ago(n.ts)}</div></li>`).join("")
+    $("news").innerHTML = items.length ? items.map((n) => `<li>${n.effect > 0 ? "🟢 " : n.effect < 0 ? "🔴 " : ""}<span class="tag">${esc(n.label)}</span><a href="${esc(n.link)}" target="_blank" rel="noopener">${esc(n.title)}</a><div class="meta">${n.reason ? esc(n.reason) + " · " : ""}${esc(n.source)} · ${ago(n.ts)}</div></li>`).join("")
       : `<li class="muted">${newsMode === "mine" && !state?.portfolio.rows.length ? "Add holdings to see news about your stocks." : "No recent news found."}</li>`;
   } catch { $("news").innerHTML = `<li class="muted">News is unavailable right now.</li>`; }
 }

@@ -223,9 +223,13 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
     @app.get("/api/news")
     async def api_news(symbol: str | None = None):
         syms = [normalize_symbol(symbol)] if symbol else list(store.holdings)
-        lists = await asyncio.gather(*(news_for(s, engine.quotes[s].name if s in engine.quotes else s, 6)
+        lists = await asyncio.gather(*(news_for(s, engine.quotes[s].name if s in engine.quotes else s, 10)
                                        for s in syms))
-        items = [it | {"label": display_symbol(it["symbol"])} for lst in lists for it in lst]
+        from . import newsfilter
+        items = []
+        for s_, lst in zip(syms, lists):
+            kept, _ = newsfilter.filter_items(lst, s_, engine.quotes[s_].name if s_ in engine.quotes else s_)
+            items += [it | {"label": display_symbol(it["symbol"])} for it in kept]
         items.sort(key=lambda x: -x["ts"])
         return items[:40]
 

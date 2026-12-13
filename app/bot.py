@@ -107,10 +107,11 @@ You also get a morning brief at 8:50 AM on trading days (yesterday's result, tod
 /highalert — when to alert on new highs: <code>smart</code> (default), <code>every</code>, <code>records</code>, <code>summary</code> or <code>off</code>
 
 <b>News</b>
-/news — latest news for stocks you hold
+/news — news on your stocks: only headlines really about them, sorted into good and bad, with the reason
 /news HDFCBANK — news for one stock
+/newstime — when news comes: 8:30 AM, 12:30 PM and 4 PM by default (or morning only, evening only, your own times, off)
 
-You also get automatic alerts when a holding moves sharply, when a price alert hits, and when fresh news appears for your holdings.
+You also get automatic alerts when a holding moves sharply, when a price alert hits, and news on your stocks at the times you choose (/newstime).
 
 Your portfolio is private: other people using this bot can't see it."""
 
@@ -376,7 +377,7 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/report": self.c_journey,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -2438,7 +2439,8 @@ class Bot:
     async def morning_brief(self) -> str:
         parts = [await self.portfolio_advice("☀️ Morning brief: your holdings today")]
         heads = []
-        for sym in list(self.store.holdings)[:15]:
+        morning_news = any(t < "09:00" for t in self.store.settings.get("news_times", self.NEWS_TIMES["3x"]))
+        for sym in ([] if morning_news else list(self.store.holdings)[:15]):
             name = self.engine.quotes[sym].name if sym in self.engine.quotes else sym
             items = [i for i in await news_for(sym, name, 3) if time.time() - i["ts"] < 86400]
             if items:
@@ -2587,6 +2589,7 @@ class Bot:
                         await self.practice_job(sent)
                         await self.crash_job(sent)
                         await self.scorecard_job(sent)
+                        await self.news_job(sent)
                         await self._schedule_user(sent)
                     except Exception:  # noqa: BLE001
                         log.exception("scheduler error")
@@ -2682,7 +2685,8 @@ class Bot:
                         buttons=[[("🕒 Update times", "/updates"), ("📈 Big-move alert", "/movealert")],
                                  [("⬆️ High alerts", "/highalert"), ("🔔 Advice updates", "/adviceupdates")],
                                  [("🤖 AI models", "/aimodels"), ("🖥 Dashboard link", "/web")],
-                                 [("🚨 Crash alert", "/crashalert"), ("✅ Status", "/status")],
+                                 [("🚨 Crash alert", "/crashalert"), ("🕒 News times", "/newstime")],
+                                 [("✅ Status", "/status")],
                                  [("⬅️ Back", "/more")]])
 
     async def c_askalert(self, chat_id, args):
@@ -3037,21 +3041,133 @@ class Bot:
             sym, q = await self._resolve(chat_id, args)
             if not q:
                 return
-            syms = [(sym, q.name)]
+            syms = [sym]
         else:
-            syms = [(s, self.engine.quotes[s].name if s in self.engine.quotes else s) for s in self.store.holdings]
+            syms = self._news_symbols()
             if not syms:
                 return await self.send(chat_id, "You don't hold any stocks yet. Try /news RELIANCE or /buy first.")
-        lists = await asyncio.gather(*(news_for(s, n, 5 if len(syms) > 1 else 8) for s, n in syms))
-        lines = []
-        for (s, _), items in zip(syms, lists):
+        note = await self.send(chat_id, "📰 Reading the latest headlines and keeping only the ones about your stocks…") \
+            if len(syms) > 3 else None
+        text, _ = await self.news_digest(syms, hours=72, per_stock=4, title="📰 News on " +
+                                         (display_symbol(syms[0]) if len(syms) == 1 else "your stocks") + " (last 3 days)")
+        if note:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+        await self.send(chat_id, text, buttons=[[("🕒 News times", "/newstime")]])
+
+    NEWS_TIMES = {"3x": ["08:30", "12:30", "16:00"], "2x": ["08:30", "16:00"], "morning": ["08:30"],
+                  "evening": ["16:00"], "off": []}
+
+    def _news_symbols(self) -> list[str]:
+        """Stocks you hold first, then your watchlist (no indices)."""
+        return [s for s in dict.fromkeys(list(self.store.holdings) + list(self.store.watchlist)) if not s.startswith("^")]
+
+    async def news_digest(self, syms: list[str], hours: float = 24, per_stock: int = 3, title: str = "📰 News",
+                          only_new: bool = False) -> tuple[str, int]:
+        """Only headlines really about each stock, sorted into good / bad / just information."""
+        from . import newsfilter
+        sem = asyncio.Semaphore(4)
+
+        async def one(sym):
+            async with sem:
+                name = self.engine.quotes[sym].name if sym in self.engine.quotes else sym
+                return sym, name, await news_for(sym, name, 12)
+        got = await asyncio.gather(*(one(x) for x in syms[:25]))
+        seen = set(self.store.data.get("seen_news") or [])
+        cut = time.time() - hours * 3600
+        groups, skipped = {1: [], -1: [], 0: []}, 0
+        for sym, name, items in got:
+            kept, dropped = newsfilter.filter_items(items, sym, name)
+            skipped += dropped
+            n = 0
+            for it in kept:
+                if (it.get("ts") or 0) < cut or (only_new and it["link"] in seen):
+                    continue
+                if n >= per_stock:
+                    break
+                n += 1
+                groups[it["effect"]].append(it)
+                seen.add(it["link"])
+        if only_new:
+            self.store.data["seen_news"] = list(seen)[-500:]
+        total = sum(len(v) for v in groups.values())
+        held = set(self.store.holdings)
+
+        def line(it):
+            tag = "" if it["symbol"] in held else " 👁"
+            why = f"{it['reason']} · " if it.get("reason") else ""
+            return (f"• <b>{display_symbol(it['symbol'])}</b>{tag}: <a href=\"{html.escape(it['link'])}\">"
+                    f"{html.escape(it['title'])}</a>\n   <i>{html.escape(why)}{html.escape(it['source'])} · {ago(it['ts'])}</i>")
+        lines = [f"<b>{title}</b>"]
+        heads = {1: "🟢 Good for the stock", -1: "🔴 Bad for the stock", 0: "⚪ Just information"}
+        for eff in (-1, 1, 0):
+            items = sorted(groups[eff], key=lambda x: (-x.get("strength", 0), -(x.get("ts") or 0)))
             if not items:
                 continue
-            lines.append(f"\n<b>📰 {display_symbol(s)}</b>")
-            for it in items:
-                lines.append(f"• <a href=\"{html.escape(it['link'])}\">{html.escape(it['title'])}</a> "
-                             f"<i>{html.escape(it['source'])} · {ago(it['ts'])}</i>")
-        await self.send(chat_id, "\n".join(lines).strip() or "No recent news found.")
+            lines.append(f"\n<b>{heads[eff]}</b> ({len(items)})")
+            lines += [line(it) for it in items[:8 if eff else 5]]
+            if eff == 0 and len(items) > 5:
+                lines.append(f"   …and {len(items) - 5} more")
+        if not total:
+            lines.append("\nNothing important about your stocks" + (" since the last update." if only_new else " right now."))
+        if skipped:
+            lines.append(f"\n<i>Skipped {skipped} headline{'s' if skipped != 1 else ''} that weren't really about your "
+                         "stocks (market round-ups, other companies, repeats). 👁 = watchlist. Not financial advice.</i>")
+        return "\n".join(lines), total
+
+    async def c_newstime(self, chat_id, args):
+        st = self.store.settings
+        if args:
+            a = args[0].lower()
+            if a in self.NEWS_TIMES:
+                st["news_times"] = self.NEWS_TIMES[a]
+            else:
+                times = []
+                for x in args:
+                    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm)?", x.lower())
+                    if not m:
+                        return await self.send(chat_id, "Send times like <code>/newstime 8:30 16:00</code>, or tap an option.")
+                    h, mi = int(m.group(1)), int(m.group(2) or 0)
+                    if m.group(3) == "pm" and h < 12:
+                        h += 12
+                    if m.group(3) == "am" and h == 12:
+                        h = 0
+                    if h > 23 or mi > 59:
+                        return await self.send(chat_id, "That time doesn't look right.")
+                    times.append(f"{h:02d}:{mi:02d}")
+                st["news_times"] = sorted(set(times))[:6]
+            self.store.save()
+        cur = st.get("news_times", self.NEWS_TIMES["3x"])
+        nice = ", ".join(datetime.strptime(t, "%H:%M").strftime("%I:%M %p").lstrip("0") for t in cur) or "off"
+        await self.send(chat_id, f"🕒 News on your stocks comes at: <b>{nice}</b>\n"
+                                 "Only headlines really about your stocks, sorted into good and bad. Nothing in between.\n"
+                                 "Your own times: <code>/newstime 9:00 18:00</code>",
+                        buttons=[[("3 times a day", "/newstime 3x"), ("Morning + evening", "/newstime 2x")],
+                                 [("Morning only", "/newstime morning"), ("Evening only", "/newstime evening")],
+                                 [("🔕 Off", "/newstime off")]])
+
+    async def news_job(self, sent: set):
+        """News digest at the person's chosen times (default 8:30 AM, 12:30 PM, 4 PM)."""
+        now = datetime.now(IST)
+        times = self.store.settings.get("news_times", self.NEWS_TIMES["3x"])
+        slot = next((t for t in times
+                     if 0 <= (now - now.replace(hour=int(t[:2]), minute=int(t[3:]), second=0, microsecond=0)).total_seconds() < 600),
+                    None)
+        if not slot:
+            return
+        key = f"{self.store.uid} {now:%Y-%m-%d} news {slot}"
+        if key in sent or self.store.data.get("news_sent") == key:
+            return
+        sent.add(key)
+        self.store.data["news_sent"] = key
+        syms = self._news_symbols()
+        if not syms:
+            return
+        first = not self.store.data.get("seen_news")
+        text, n = await self.news_digest(syms, hours=24 if first else 18, title=f"📰 News on your stocks · "
+                                         f"{now.strftime('%I:%M %p').lstrip('0')}", only_new=True)
+        self.store.save()
+        if n:
+            await self.send(self.store.chat_id, text, buttons=[[("🕒 Change news times", "/newstime")]])
 
     async def c_market(self, chat_id, args):
         lines = ["<b>Market</b>"]
@@ -3072,13 +3188,9 @@ class Bot:
     # ---------- background alerts ----------
     async def watchers(self):
         sub = self.engine.subscribe()
-        last_news = 0.0
         while True:
             await sub.get()
             events, self.engine.events[:] = list(self.engine.events), []
-            news_due = config.NEWS_PUSH_MINUTES > 0 and time.time() - last_news > config.NEWS_PUSH_MINUTES * 60
-            if news_due:
-                last_news = time.time()
             for uid in self.store.all_users():
                 with self.store.as_user(uid):
                     try:
@@ -3086,8 +3198,6 @@ class Bot:
                         await self.check_plans()
                         await self.check_moves()
                         await self.check_highs(events)
-                        if news_due:
-                            asyncio.create_task(self.push_news())   # keeps this user's context
                     except Exception:  # noqa: BLE001
                         log.exception("alert check failed")
 
@@ -3121,28 +3231,6 @@ class Bot:
                 word = "up" if q.change_pct > last else "down"
                 await self.send(self.store.chat_id, f"{'📈' if word == 'up' else '📉'} Big move: <b>{display_symbol(sym)}</b> is {word}, now "
                                                     f"{signed(q.change, q.change_pct)} today\n\n" + self.quote_text(q))
-
-    async def push_news(self):
-        seen = set(self.store.data["seen_news"])
-        first_run = not seen
-        fresh = []
-        for sym in list(self.store.holdings):
-            name = self.engine.quotes[sym].name if sym in self.engine.quotes else sym
-            for it in await news_for(sym, name, 5):
-                if it["link"] and it["link"] not in seen:
-                    seen.add(it["link"])
-                    if time.time() - it["ts"] < 6 * 3600:
-                        fresh.append(it)
-        self.store.data["seen_news"] = list(seen)[-500:]
-        self.store.save()
-        if first_run or not fresh:
-            return   # don't flood on the very first run
-        lines = ["<b>📰 New on your stocks</b>"]
-        for it in fresh[:8]:
-            lines.append(f"• <b>{display_symbol(it['symbol'])}</b>: <a href=\"{html.escape(it['link'])}\">"
-                         f"{html.escape(it['title'])}</a> <i>{html.escape(it['source'])}</i>")
-        await self.send(self.store.chat_id, "\n".join(lines))
-
 
     # ---------- linking your own broker account ----------
     CONNECT_MENU = ("<b>Link your broker account</b>\n\n"
