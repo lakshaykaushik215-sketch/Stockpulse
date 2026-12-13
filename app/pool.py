@@ -94,7 +94,7 @@ def fit(series: dict, seeds=(0,)) -> dict:
     Y = np.concatenate(all_y)
     R = np.concatenate(all_r)
     n = len(Y)
-    base = base_hits / n
+    base = max(base_hits / n, 0.5)                  # never easier than a coin flip
     models = {}
     for k in all_p:
         P = np.concatenate(all_p[k])
@@ -131,11 +131,62 @@ def fit(series: dict, seeds=(0,)) -> dict:
     bins = np.clip(np.searchsorted(edges, P, side="right") - 1, 0, 9)
     calib = [{"up": round(float(Y[bins == b].mean()), 3) if (bins == b).any() else None,
               "ret": round(float(R[bins == b].mean()) * 100, 2) if (bins == b).any() else None} for b in range(10)]
+    move = _fit_move(parts, tr_order=order, Xtr=Xtr, mu=mu, sd=sd)
     report = {"ok": True, "stocks": len(parts), "test_windows": int(n), "train_windows": int(len(Xtr)),
+              "move": move["report"],
               "baseline": round(base, 4), "needed_edge": round(need, 4), "models": models,
               "weight": weight, "trusted": weight >= 0.99, "per_stock": per_stock, "day": _today(),
               "quantiles": quant, "calib": calib, "up_rate": round(float(Y.mean()), 3)}
-    return {"ok": True, "nets": nets, "mu": mu, "sd": sd, "report": report}
+    return {"ok": True, "nets": nets, "move_nets": move["nets"], "mu": mu, "sd": sd, "report": report}
+
+
+def _scale(X):
+    """A stock's usual 5-day move at each window: its 20-day daily volatility × √5 (feature 3, raw)."""
+    return np.maximum(X[:, -1, 3].astype(float), 1e-4) * math.sqrt(ml.HORIZON)
+
+
+def _fit_move(parts, tr_order, Xtr, mu, sd) -> dict:
+    """Second job for the same three models: will the next 5 days move MORE than usual for this stock?
+    Big and small moves come in clusters, so this is far more predictable than the direction.
+    Tested like the direction: on each stock's last 20% of days, never seen in training."""
+    H = ml.HORIZON
+    mtr = np.concatenate([np.abs(r[:s - H]) / _scale(X[:s - H]) for _, X, y, r, t, s in parts])[tr_order]
+    mtr = mtr[-len(Xtr):]
+    thr = float(np.median(mtr))
+    ybig = (mtr > thr).astype(float)
+    nets = {k: [ml.train(k, Xtr, ybig, seed=7, epochs=15, patience=3)] for k in ml.MODELS}
+    P, M, odd = [], [], []
+    for i, (_, X, y, r, t, s) in enumerate(parts):
+        Xte = (X[s:] - mu) / sd
+        P.append(np.mean([nets[k][0].predict(Xte) for k in ml.MODELS], axis=0))
+        M.append(np.abs(r[s:]) / _scale(X[s:]))
+        odd.append(np.full(len(P[-1]), i % 2))
+    P, M, odd = np.concatenate(P), np.concatenate(M), np.concatenate(odd)
+    big = (M > thr).astype(float)
+    acc = float(((P >= 0.5) == (big == 1)).mean())
+    base_acc = float(max(big.mean(), 1 - big.mean()))
+    edges = np.quantile(P, np.linspace(0, 1, 11))
+
+    def calib(mask):
+        b = np.clip(np.searchsorted(edges, P[mask], side="right") - 1, 0, 9)
+        mm = M[mask]
+        return [float(mm[b == j].mean()) if (b == j).any() else float(mm.mean()) for j in range(10)]
+    # calibrate on half the stocks, judge on the other half (so the test is fair)
+    cal_a = calib(odd == 0)
+    bt = np.clip(np.searchsorted(edges, P[odd == 1], side="right") - 1, 0, 9)
+    pred = np.array([cal_a[j] for j in bt])
+    actual = M[odd == 1]
+    const = float(M[odd == 0].mean())
+    mae_model = float(np.abs(actual - pred).mean())
+    mae_base = float(np.abs(actual - const).mean())
+    better = 1 - mae_model / mae_base if mae_base else 0.0
+    cal_all = calib(np.ones(len(P), bool))
+    mean_all = float(M.mean())
+    trusted = better >= 0.02 and acc >= base_acc + 0.02
+    rep = {"accuracy": round(acc, 4), "baseline": round(base_acc, 4), "better": round(better, 4),
+           "trusted": trusted, "edges": [round(float(e), 5) for e in edges],
+           "factor": [round(c / mean_all, 3) for c in cal_all], "windows": int(len(P))}
+    return {"nets": nets, "report": rep}
 
 
 def ready() -> bool:
@@ -161,8 +212,14 @@ def predict(close, volume=None) -> dict | None:
     q = (_state["report"] or {}).get("quantiles") or []
     pct = int(np.searchsorted(q, team)) if q else 50        # 0..100: how bullish vs. all tested calls
     cal = ((_state["report"] or {}).get("calib") or [{}] * 10)[min(9, pct // 10)]
-    return {"team": round(team, 3), "each": {k: round(v, 3) for k, v in each.items()}, "rank": min(100, pct),
-            "calib_up": cal.get("up"), "calib_ret": cal.get("ret")}
+    out = {"team": round(team, 3), "each": {k: round(v, 3) for k, v in each.items()}, "rank": min(100, pct),
+           "calib_up": cal.get("up"), "calib_ret": cal.get("ret")}
+    mv = (_state["report"] or {}).get("move")
+    if mv and m.get("move_nets"):
+        pb = float(np.mean([m["move_nets"][k][0].predict(x)[0] for k in ml.MODELS]))
+        j = int(np.clip(np.searchsorted(mv["edges"], pb, side="right") - 1, 0, 9))
+        out.update(move_prob=round(pb, 3), move_factor=mv["factor"][j], move_trusted=mv["trusted"])
+    return out
 
 
 def stock_view(sym: str, close, volume=None) -> dict | None:
@@ -180,7 +237,26 @@ def stock_view(sym: str, close, volume=None) -> dict | None:
             "trusted": w > 0, "stock_test": ps, "pool": {k: rep[k] for k in ("stocks", "test_windows", "baseline",
                                                                                 "needed_edge", "weight")},
             "team_test": rep["models"]["TEAM"], "models_test": {k: rep["models"][k] for k in ml.MODELS},
-            "horizon": ml.HORIZON}
+            "horizon": ml.HORIZON, "move_factor": p.get("move_factor"), "move_trusted": p.get("move_trusted", False),
+            "move_prob": p.get("move_prob")}
+
+
+async def history(source, sym: str) -> list:
+    """Daily prices; a BSE stock with little history on BSE uses its NSE twin (same company, ~same price)."""
+    try:
+        days = [d for d in await source.daily(sym) if d[1]]
+    except Exception as e:  # noqa: BLE001
+        log.info("no history for %s (%s)", sym, e)
+        days = []
+    if len(days) < 250 and sym.endswith(".BO"):
+        try:
+            twin = [d for d in await source.daily(sym[:-3] + ".NS") if d[1]]
+        except Exception:  # noqa: BLE001
+            twin = []
+        if len(twin) > len(days):
+            log.info("%s: using NSE price history (%d days instead of %d)", sym, len(twin), len(days))
+            days = twin
+    return days
 
 
 async def ensure(source, symbols: list[str]) -> dict | None:
@@ -192,12 +268,7 @@ async def ensure(source, symbols: list[str]) -> dict | None:
             return _state["report"]
         series = {}
         for s in symbols:
-            try:
-                days = await source.daily(s)
-            except Exception as e:  # noqa: BLE001
-                log.info("team AI: no history for %s (%s)", s, e)
-                continue
-            days = [d for d in days if d[1]]
+            days = await history(source, s)
             _series[s] = (_today(), days)
             if len(days) >= 120:
                 series[s] = ([d[1] for d in days], [d[2] or 0 for d in days], [d[0] for d in days])
@@ -211,7 +282,8 @@ async def ensure(source, symbols: list[str]) -> dict | None:
         if not res.get("ok"):
             log.warning("team AI not trained: %s", res.get("reason"))
             return None
-        _state.update(day=_today(), models={"nets": res["nets"], "mu": res["mu"], "sd": res["sd"]},
+        _state.update(day=_today(), models={"nets": res["nets"], "move_nets": res.get("move_nets"),
+                                            "mu": res["mu"], "sd": res["sd"]},
                       report=res["report"])
         log.info("team AI trained on %d stocks in %.0fs: team accuracy %.3f vs %.3f (weight %.2f)",
                  res["report"]["stocks"], time.time() - t0, res["report"]["models"]["TEAM"]["accuracy"],
@@ -223,10 +295,7 @@ async def daily(source, sym: str) -> list:
     hit = _series.get(sym)
     if hit and hit[0] == _today():
         return hit[1]
-    try:
-        days = [d for d in await source.daily(sym) if d[1]]
-    except Exception:  # noqa: BLE001
-        days = []
+    days = await history(source, sym)
     _series[sym] = (_today(), days)
     return days
 
@@ -248,7 +317,8 @@ async def view_for(source, sym: str) -> dict | None:
            "call_prob": v["calib_up"], "rank": v["rank"], "each": v["each"], "calib_ret": v["calib_ret"],
            "up_rate": v["up_rate"], "stock_test": v["stock_test"], "stocks": rep["stocks"],
            "test_windows": rep["test_windows"], "team_test": team_test, "models_test": v["models_test"],
-           "baseline": rep["baseline"]}
+           "baseline": rep["baseline"], "move_factor": v.get("move_factor"), "move_trusted": v.get("move_trusted"),
+           "move_test": rep.get("move")}
     if w > 0 and v["calib_up"] is not None:
         res["prob_up"] = v["calib_up"]
     try:

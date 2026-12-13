@@ -141,6 +141,9 @@ async def weak_holdings(source, holdings: dict) -> list[dict]:
 def plan(w: dict) -> dict:
     """Buy plan for one pick: stop loss, likely range next week."""
     p, s5 = w["price"], w["sd"] * math.sqrt(5)
+    ai = w.get("ai") or {}
+    if ai.get("move_trusted") and ai.get("move_factor"):
+        s5 *= max(0.6, min(1.8, float(ai["move_factor"])))
     stop = w["low5"] * 0.99 if w["low5"] >= p * 0.94 else p * 0.95
     cs = (w.get("chart") or {}).get("stop")
     if cs and p * 0.92 <= cs < p:

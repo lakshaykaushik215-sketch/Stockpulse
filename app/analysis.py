@@ -243,8 +243,12 @@ def price_outlook(price, closes, fund, ai, verdict, agree, against) -> dict:
     tilt = 0.0
     if ai and ai.get("trusted") and ai.get("prob_up") is not None:
         tilt = (ai["prob_up"] - 0.5) * 0.8          # -0.4..+0.4 of one standard move
+    factor = 1.0
+    if ai and ai.get("move_trusted") and ai.get("move_factor"):
+        factor = max(0.6, min(1.8, float(ai["move_factor"])))   # AI team: bigger or smaller move than usual
+        out["ai_range"] = round(factor, 2)
     for key, days in (("week", 5), ("month", 21)):
-        s = sd * math.sqrt(days)
+        s = sd * math.sqrt(days) * (factor if key == "week" else math.sqrt(factor))
         lo, hi = price * math.exp((tilt - 1) * s), price * math.exp((tilt + 1) * s)
         out[key] = (_round_price(lo), _round_price(hi))
     # how far it can go: nearest meaningful level above

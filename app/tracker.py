@@ -34,7 +34,7 @@ def kind_of(label: str) -> str:
 
 
 # ---------------------------------------------------------------- scorecard
-def log_advice(data: dict, sym: str, label: str, price: float, day: str | None = None):
+def log_advice(data: dict, sym: str, label: str, price: float, day: str | None = None, rng=None):
     """One entry per stock per day (the latest advice of the day wins)."""
     if not price:
         return
@@ -44,8 +44,13 @@ def log_advice(data: dict, sym: str, label: str, price: float, day: str | None =
     for e in reversed(log_[-60:]):
         if e["day"] == day and e["sym"] == sym and "result" not in e:
             e.update(kind=k, price=round(price, 2))
+            if rng:
+                e["rng"] = [round(rng[0], 2), round(rng[1], 2)]
             return
-    log_.append({"day": day, "sym": sym, "kind": k, "price": round(price, 2)})
+    e = {"day": day, "sym": sym, "kind": k, "price": round(price, 2)}
+    if rng:
+        e["rng"] = [round(rng[0], 2), round(rng[1], 2)]
+    log_.append(e)
     if len(log_) > 600:
         del log_[:len(log_) - 600]
 
@@ -77,6 +82,8 @@ def judge(entries: list[dict], prices: dict[str, float], today: str | None = Non
         e["now"] = round(p, 2)
         e["judged"] = today or _today()
         e["ok"] = right(e["kind"], move)
+        if e.get("rng"):
+            e["in_rng"] = e["rng"][0] <= p <= e["rng"][1]
         done.append(e)
     return done
 
@@ -87,6 +94,8 @@ def totals(data: dict) -> dict:
     for k in ("BUY", "HOLD", "SELL", "KEEP"):
         jj = [e for e in j if e["kind"] == k]
         out[k] = (sum(1 for e in jj if e["ok"]), len(jj))
+    rr = [e for e in j if "in_rng" in e]
+    out["range"] = (sum(1 for e in rr if e["in_rng"]), len(rr))
     return out
 
 

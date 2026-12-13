@@ -821,7 +821,10 @@ class Bot:
                          + (f"up {gain}%" if gain > 0 else f"down {abs(gain)}%" if gain < 0 else "flat") + ")")
         lines += ["", f"👉 <b>{html.escape(todo, quote=False)}</b>", ""]
         if o.get("week"):
-            lines.append(f"📅 Next week: {rupees(o['week'][0])} to {rupees(o['week'][1])}")
+            lines.append(f"📅 Next week: {rupees(o['week'][0])} to {rupees(o['week'][1])}"
+                         + ((" (AI team expects a bigger move than usual)" if o["ai_range"] > 1.1 else
+                             " (AI team expects a calmer week than usual)" if o["ai_range"] < 0.9 else "")
+                            if o.get("ai_range") else ""))
         stop, target = self.suggested_levels(a, q.price)
         if target:
             lines.append(f"🎯 Target: {rupees(target)} ({(target / q.price - 1) * 100:+.0f}%)")
@@ -927,7 +930,7 @@ class Bot:
                 await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
             chk = await self.sell_check(sym, q.price) if sym in self.store.holdings else None
             label = self.holder_action(a, chk, q.price)[0] if sym in self.store.holdings else self.VERDICT_ICON[a["verdict"]]
-            self._log_advice(sym, label, q.price)
+            self._log_advice(sym, label, q.price, a)
             if sym in self.store.holdings:
                 self.store.data.setdefault("advice_state", {})[sym] = label
                 self.store.save()
@@ -1722,6 +1725,14 @@ class Bot:
                      f"So it counts with <b>{'full' if w >= 0.99 else str(round(w * 100)) + '%' if w > 0 else 'no'} weight</b> in the advice"
                      + (" (clearly better than luck)." if w >= 0.99 else " (only a little better than luck)." if w > 0
                         else " right now (not clearly better than luck); you still see its view.")]
+            mv = rep.get("move")
+            if mv:
+                lines += ["", "<b>Second job: how BIG the next 5 days' move will be</b> (bigger or smaller than usual)",
+                          f"  Right {mv['accuracy'] * 100:.1f}% of the time (always guessing: {mv['baseline'] * 100:.1f}%) · "
+                          f"move-size error {mv['better'] * 100:+.1f}% better than using the usual move",
+                          ("  ✅ Good enough: it now widens or narrows your next-week ranges and stop losses."
+                           if mv["trusted"] else
+                           "  Not clearly better yet, so ranges still come from each stock's usual move. Retested every morning.")]
             rows = []
             for s in syms[:20]:
                 v = await pool.view_for(self.engine.source, s)
@@ -1860,6 +1871,9 @@ class Bot:
             names = {"BUY": "BUY", "HOLD": "HOLD", "SELL": "SELL", "KEEP": "DON'T SELL"}
             parts = [f"{names[k]} {t[k][0]}/{t[k][1]}" for k in names if t[k][1]]
             lines.append(" · ".join(parts))
+            ri, rn = t.get("range", (0, 0))
+            if rn:
+                lines.append(f"📅 Next-week range held {ri} of {rn} times ({round(ri / rn * 100)}%; it aims for about 2 in 3)")
             if t["all"] >= 10 and t["right"] / t["all"] < 0.5:
                 lines.append("⚠️ Right less than half the time so far: treat the advice as one opinion only.")
         elif not judged:
@@ -2110,7 +2124,7 @@ class Bot:
                 continue
             chk = await self.sell_check(sym, q.price)
             label, todo = self.holder_action(a, chk, q.price)
-            self._log_advice(sym, label, q.price)
+            self._log_advice(sym, label, q.price, a)
             before = state.get(sym)
             state[sym] = label
             if before and before != label:
@@ -2289,9 +2303,10 @@ class Bot:
             out.append((btn[:30], f"/advice {x}"))
         return [out[i:i + cols] for i in range(0, len(out), cols)]
 
-    def _log_advice(self, sym: str, label: str, price: float):
+    def _log_advice(self, sym: str, label: str, price: float, a: dict | None = None):
         try:
-            tracker.log_advice(self.store.data, sym, label, price)
+            wk = ((a or {}).get("outlook") or {}).get("week")
+            tracker.log_advice(self.store.data, sym, label, price, rng=wk)
         except Exception:  # noqa: BLE001
             log.exception("advice log")
 
@@ -2322,7 +2337,7 @@ class Bot:
             label, _ = self.holder_action(a, chk, q.price if q else 0)
             self.store.data.setdefault("advice_state", {})[sym] = label
             if q:
-                self._log_advice(sym, label, q.price)
+                self._log_advice(sym, label, q.price, a)
             name = f"<b>{display_symbol(sym)}</b>" + (f" {rupees(q.price)}" if q else "")
             if not chk or not q:
                 groups["na"].append((sym, f"• {name}: {label}"))
