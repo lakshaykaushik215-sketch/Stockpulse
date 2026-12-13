@@ -22,6 +22,8 @@ from . import ml
 log = logging.getLogger(__name__)
 
 MAX_TRAIN = 24000          # windows used for training (keeps the small server fast)
+MAX_DAYS = 3 * 250         # last ~3 years of each stock (memory: the server has 512 MB)
+MAX_STOCKS = 90
 _state = {"day": None, "models": None, "report": None, "busy": False}
 _series: dict = {}         # symbol -> (day, close, volume, days) recent daily prices
 _lock = asyncio.Lock()
@@ -46,9 +48,10 @@ def fit(series: dict, seeds=(0,)) -> dict:
         c = np.asarray(c, float)
         if len(c) < 120:
             continue
-        X, y, r, latest, t_idx = _windows(c, v, ts)
+        X, y, r, latest, t_idx = _windows(c[-MAX_DAYS:], v[-MAX_DAYS:], ts[-MAX_DAYS:])
         if len(X) < 60:
             continue
+        X = X.astype(np.float32)
         n_test = max(20, int(len(X) * 0.2))
         parts.append((sym, X, y, r, t_idx, len(X) - n_test))
     if len(parts) < 5:
@@ -200,7 +203,11 @@ async def ensure(source, symbols: list[str]) -> dict | None:
                 series[s] = ([d[1] for d in days], [d[2] or 0 for d in days], [d[0] for d in days])
             await asyncio.sleep(0.2)
         t0 = time.time()
+        if len(series) > MAX_STOCKS:
+            series = dict(list(series.items())[:MAX_STOCKS])
         res = await asyncio.to_thread(fit, series)
+        import gc
+        gc.collect()
         if not res.get("ok"):
             log.warning("team AI not trained: %s", res.get("reason"))
             return None

@@ -97,7 +97,14 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
 
     @app.get("/healthz")
     async def healthz():
-        return {"ok": True}
+        """Render checks this. If the Telegram bot's loop has stopped for 10 minutes, report it,
+        so Render restarts the server by itself."""
+        hb = config.BOT_HEARTBEAT
+        if hb.get("started") and hb.get("t") and time.time() - hb["t"] > 600:
+            from fastapi.responses import JSONResponse
+            return JSONResponse({"ok": False, "bot": "stopped"}, status_code=503)
+        return {"ok": True, "bot": "running" if hb.get("t") else hb.get("error", "starting"),
+                "memory_mb": round(config.memory_mb() or 0)}
 
     def snapshot() -> dict:
         view = engine.quotes

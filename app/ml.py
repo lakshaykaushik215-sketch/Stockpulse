@@ -99,9 +99,15 @@ class _Net:
             self.p["b"][hidden:2 * hidden] = 1.0     # LSTM forget gate starts open
         self.H = hidden
 
-    def predict(self, X):
-        h = self._forward(X)
-        return _sig(h @ self.p["Wy"] + self.p["by"])[:, 0]
+    def predict(self, X, chunk=2048):
+        """In chunks, and the training cache is dropped afterwards, so a big prediction doesn't
+        hold hundreds of MB on the small server."""
+        out = []
+        for i in range(0, len(X), chunk):
+            h = self._forward(X[i:i + chunk])
+            out.append(_sig(h @ self.p["Wy"] + self.p["by"])[:, 0])
+        self.cache, self.X = [], None
+        return np.concatenate(out) if out else np.zeros(0)
 
     def grads(self, X, y):
         h = self._forward(X)

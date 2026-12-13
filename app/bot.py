@@ -163,6 +163,8 @@ class Bot:
         self.convo: dict[int, dict] = {}          # chat -> in-progress /connect answers
         self._pa_order: dict = {}                 # user -> stock order of their last advice list
         self._pa_group: dict = {}                 # user -> {stock: sell / grow / loss}
+        self._file_backup_at: dict[str, float] = {}
+        self._backup_later: set[str] = set()
         self.username = ""
         self.brokers = engine.brokers             # everyone's own broker accounts (BrokerPool)
         if self.brokers:
@@ -243,11 +245,17 @@ class Bot:
         return False
 
     async def run(self):
-        me = await self.call("getMe")
-        if not me:
-            log.error("Telegram didn't accept the bot token. Run set-token.bat to enter it again. "
-                      "The website keeps running.")
-            return
+        me, wait = None, 5
+        while not me:
+            me = await self.call("getMe")
+            if not me:
+                # a network blip at start-up used to stop the bot for good; keep trying instead
+                log.error("Telegram didn't answer or didn't accept the bot token; trying again in %ss. "
+                          "If this keeps happening, check TELEGRAM_BOT_TOKEN in Render's Environment settings.", wait)
+                config.BOT_HEARTBEAT["error"] = "Telegram didn't accept the bot token or didn't answer"
+                await asyncio.sleep(wait)
+                wait = min(wait * 2, 300)
+        config.BOT_HEARTBEAT.pop("error", None)
         self.username = me.get("username", "")
         log.info("Telegram bot @%s running. Open it in Telegram and send /start", self.username)
         await self.restore_backup()
@@ -262,7 +270,9 @@ class Bot:
         asyncio.create_task(self.scheduler())
         asyncio.create_task(self.ai_warmup())
         offset = 0
+        config.BOT_HEARTBEAT["started"] = time.time()
         while True:
+            config.BOT_HEARTBEAT["t"] = time.time()
             upd = await self.call("getUpdates", offset=offset, timeout=30,
                                   allowed_updates=["message", "callback_query"])
             if upd is None:
@@ -270,41 +280,54 @@ class Bot:
                 continue
             for u in upd:
                 offset = u["update_id"] + 1
-                cq = u.get("callback_query")
-                if cq:
-                    cid = ((cq.get("message") or {}).get("chat") or {}).get("id")
-                    asyncio.create_task(self.call("answerCallbackQuery", callback_query_id=cq["id"]))
-                    data = cq.get("data") or ""
-                    if cid and self.store.is_member(cid):
-                        if data.startswith("why:"):
-                            data = "/why " + data[4:]
-                        if data.startswith("/"):
-                            asyncio.create_task(self._as(cid, self.handle(cid, data)))
-                    continue
-                msg = u.get("message") or {}
-                text = (msg.get("text") or msg.get("caption") or "").strip()
-                chat = msg.get("chat") or {}
-                chat_id = chat.get("id")
-                doc = msg.get("document")
-                if (not text and not doc) or chat_id is None:
-                    continue
-                if chat.get("type", "private") != "private":
-                    continue          # personal data: private chats only
-                name = " ".join(filter(None, [(msg.get("from") or {}).get("first_name"),
-                                              (msg.get("from") or {}).get("last_name")]))
-                if not await self.admit(chat_id, text, name):
-                    continue
-                if name and self.store.root["names"].get(str(chat_id)) != name:
-                    self.store.root["names"][str(chat_id)] = name
-                if doc:
-                    asyncio.create_task(self._as(chat_id, self.handle_document(chat_id, doc, text)))
-                else:
-                    asyncio.create_task(self._as(chat_id, self.handle(chat_id, text, msg.get("message_id"))))
+                try:
+                    await self._dispatch(u)
+                except Exception:  # noqa: BLE001
+                    log.exception("couldn't handle a Telegram update")
+
+    async def _dispatch(self, u: dict):
+        """One incoming update: a button tap or a message. Never lets one bad update stop the bot."""
+        cq = u.get("callback_query")
+        if cq:
+            cid = ((cq.get("message") or {}).get("chat") or {}).get("id")
+            asyncio.create_task(self.call("answerCallbackQuery", callback_query_id=cq["id"]))
+            data = cq.get("data") or ""
+            if cid and self.store.is_member(cid):
+                if data.startswith("why:"):
+                    data = "/why " + data[4:]
+                if data.startswith("/"):
+                    asyncio.create_task(self._as(cid, self.handle(cid, data)))
+            return
+        msg = u.get("message") or {}
+        text = (msg.get("text") or msg.get("caption") or "").strip()
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+        doc = msg.get("document")
+        if (not text and not doc) or chat_id is None:
+            return
+        if chat.get("type", "private") != "private":
+            return            # personal data: private chats only
+        name = " ".join(filter(None, [(msg.get("from") or {}).get("first_name"),
+                                      (msg.get("from") or {}).get("last_name")]))
+        if not await self.admit(chat_id, text, name):
+            return
+        if name and self.store.root["names"].get(str(chat_id)) != name:
+            self.store.root["names"][str(chat_id)] = name
+        if doc:
+            asyncio.create_task(self._as(chat_id, self.handle_document(chat_id, doc, text)))
+        else:
+            asyncio.create_task(self._as(chat_id, self.handle(chat_id, text, msg.get("message_id"))))
 
     async def _as(self, chat_id, coro):
-        """Run a handler as this user (their own portfolio and settings)."""
+        """Run a handler as this user (their own portfolio and settings). If it fails, say so
+        instead of staying silent."""
         self.store.use(chat_id)
-        return await coro
+        try:
+            return await coro
+        except Exception:  # noqa: BLE001
+            log.exception("command failed for %s", chat_id)
+            await self.send(chat_id, "⚠️ Sorry, something went wrong with that. Please try again in a minute, "
+                                     "or tap /menu.")
 
     # ---------- commands ----------
     async def handle(self, chat_id: int, text: str, msg_id: int | None = None):
@@ -2597,6 +2620,14 @@ class Bot:
                  f"⚠️ {html.escape(h['error'])}" if h.get("error") else "✅ All good",
                  "", self.broker_status(chat_id)]
         if self.store.is_admin(chat_id):
+            from . import pool
+            mem = config.memory_mb()
+            up = time.time() - (config.BOT_HEARTBEAT.get("started") or time.time())
+            rep = pool.report() or {}
+            lines.append(f"\n🖥 Server: running {up / 3600:.1f} h since last restart"
+                         + (f", memory {mem:.0f} of 512 MB" if mem else "")
+                         + (f"\n🤖 AI team trained on {rep.get('stocks')} stocks today" if pool.ready() else
+                            "\n🤖 AI team: not trained yet today"))
             lines.append(f"\n👥 Users: {len(self.store.all_users())} · /users · /invite")
             if not linked:
                 lines.append(self.angel_settings_text().strip())
@@ -3593,6 +3624,19 @@ class Bot:
             return
         ud = self.store.root["users"][uid]
         if len(text) > 4000:
+            # a big backup is a file: send it at most every 10 minutes, not on every small change
+            last = self._file_backup_at.get(uid, 0)
+            if time.time() - last < 600:
+                if uid not in self._backup_later:
+                    self._backup_later.add(uid)
+
+                    async def later():
+                        await asyncio.sleep(600 - (time.time() - last) + 1)
+                        self._backup_later.discard(uid)
+                        self.schedule_backup(uid)
+                    asyncio.get_running_loop().create_task(later())
+                return
+            self._file_backup_at[uid] = time.time()
             return await self._write_backup_file(uid, chat_id, body, text)
         mid = ud.get("backup_msg_id")
         if mid:

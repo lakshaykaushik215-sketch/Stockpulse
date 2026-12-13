@@ -67,3 +67,18 @@ def display_symbol(sym: str) -> str:
     if sym in INDICES:
         return INDICES[sym]
     return sym.removesuffix(".NS").removesuffix(".BO") + (" (BSE)" if sym.endswith(".BO") else "")
+
+# Heartbeat of the Telegram bot's message loop: /healthz reports a problem when it stops,
+# so Render restarts the server by itself.
+BOT_HEARTBEAT = {"t": None, "started": None}
+
+
+def memory_mb() -> float | None:
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024
+    except OSError:
+        return None
+    return None
