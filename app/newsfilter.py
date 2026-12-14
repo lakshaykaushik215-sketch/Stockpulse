@@ -115,7 +115,7 @@ def filter_items(items: list[dict], sym: str, name: str = "") -> tuple[list[dict
     Each kept item gains "effect", "reason", "strength". Returns (kept, how many were dropped)."""
     kept, keys, dropped = [], [], 0
     for it in sorted(items, key=lambda x: -(x.get("ts") or 0)):
-        if relevance(it.get("title", ""), sym, name) != "direct":
+        if not it.get("official") and relevance(it.get("title", ""), sym, name) != "direct":
             dropped += 1
             continue
         k = _key(it["title"])

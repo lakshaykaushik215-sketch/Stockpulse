@@ -34,7 +34,8 @@ def kind_of(label: str) -> str:
 
 
 # ---------------------------------------------------------------- scorecard
-def log_advice(data: dict, sym: str, label: str, price: float, day: str | None = None, rng=None):
+def log_advice(data: dict, sym: str, label: str, price: float, day: str | None = None, rng=None,
+               parts: dict | None = None):
     """One entry per stock per day (the latest advice of the day wins)."""
     if not price:
         return
@@ -44,10 +45,14 @@ def log_advice(data: dict, sym: str, label: str, price: float, day: str | None =
     for e in reversed(log_[-60:]):
         if e["day"] == day and e["sym"] == sym and "result" not in e:
             e.update(kind=k, price=round(price, 2))
+            if parts:
+                e["parts"] = {a: round(b, 2) for a, b in parts.items() if b}
             if rng:
                 e["rng"] = [round(rng[0], 2), round(rng[1], 2)]
             return
     e = {"day": day, "sym": sym, "kind": k, "price": round(price, 2)}
+    if parts:
+        e["parts"] = {a: round(b, 2) for a, b in parts.items() if b}
     if rng:
         e["rng"] = [round(rng[0], 2), round(rng[1], 2)]
     log_.append(e)
@@ -185,3 +190,28 @@ def summary(pr: dict, prices: dict[str, float]) -> dict:
     wins = sum(1 for c in closed if c["pnl"] > 0)
     return {"value": round(value, 2), "pnl": round(value - START_CASH, 2), "pct": round((value / START_CASH - 1) * 100, 2),
             "cash": pr.get("cash", 0), "open": len(pr.get("open", {})), "closed": len(closed), "wins": wins}
+
+
+# ---------------------------------------------------------------- learning from the scorecard
+MIN_JUDGED = 20
+
+
+def signal_hits(entries: list[dict]) -> dict:
+    """For each signal: how often its direction (for or against the stock) matched the real move a
+    week later. Tiny moves (under 0.5%) don't count either way."""
+    out = {}
+    for e in entries:
+        if "result" not in e or abs(e["result"]) < 0.005:
+            continue
+        for k, v in (e.get("parts") or {}).items():
+            if not v:
+                continue
+            r, n = out.get(k, (0, 0))
+            out[k] = (r + ((v > 0) == (e["result"] > 0)), n + 1)
+    return out
+
+
+def signal_weights(entries: list[dict]) -> dict:
+    """weight = 1 + (accuracy − 50%) × 4, kept between 0.5 and 1.5, once a signal has 20+ judged calls."""
+    return {k: round(min(1.5, max(0.5, 1 + (r / n - 0.5) * 4)), 2)
+            for k, (r, n) in signal_hits(entries).items() if n >= MIN_JUDGED}

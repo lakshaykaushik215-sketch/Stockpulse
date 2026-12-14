@@ -144,10 +144,16 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
         reasons.append(f"News last few days (only headlines about this company): {good} good, {bad} bad, "
                        f"{len(scored) - good - bad} just information")
 
+    # 3b. Market and sector mood, delivery %, company numbers, the tree model's setup score
+    ex = await _extras(source, sym, fund, holding)
+    for k in ("market", "quality", "delivery", "setup"):
+        parts[k] = ex["parts"].get(k, 0.0)
+    reasons.extend(ex["reasons"])
+
     def to_verdict(sc):
         return "BUY" if sc >= 3 else "SELL" if sc <= -2 else "HOLD"
 
-    formula_score = parts["analysts"] + parts["trend"] + parts["news"]
+    formula_score = sum(parts.values())
     formula = {"score": round(formula_score, 1), "verdict": to_verdict(formula_score), "reasons": list(reasons)}
 
     # 4. AI time-series models
@@ -186,8 +192,16 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
     if claude and not claude.get("error"):
         parts["claude"] = CLAUDE_POINTS[claude["verdict"]] * CONF_WEIGHT.get(claude["confidence"], 0.5)
 
+    for k in parts:                      # signals that were right more often (scorecard) count a bit more
+        parts[k] *= WEIGHTS.get(k, 1.0)
     score = sum(parts.values())
     verdict = to_verdict(score)
+    gate = None
+    if verdict == "BUY" and not holding and ex.get("results_in") is not None:
+        gate = (f"Results are due in {ex['results_in']} day(s). Prices often jump either way on results, "
+                "so wait for them before buying.")
+        verdict = "HOLD"
+        reasons.append(gate)
 
     # Personal angle for stocks you own
     personal = None
@@ -223,8 +237,65 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
             "parts": {k: round(v, 2) for k, v in parts.items()}, "reasons": reasons, "personal": personal,
             "formula": {"score": formula["score"], "verdict": formula["verdict"]},
             "ai": ai, "ai_lines": ai_lines, "claude": claude, "claude_on": llm.enabled(), "chart": chart,
-            "why": why_lines(parts, score, verdict, ai, claude),
+            "why": why_lines(parts, score, verdict, ai, claude) + ([gate] if gate else []),
+            "results_in": ex.get("results_in"), "gate": gate, "setup": ex.get("setup"),
+            "market": ex.get("market"), "sector": ex.get("sector"), "delivery": ex.get("delivery"),
+            "quality": ex.get("quality"),
             "headlines": sorted(scored, key=lambda s: -abs(s["tone"]))[:4], "rsi": rsi}
+
+
+WEIGHTS: dict = {}          # learned from the scorecard: {part: 0.5..1.5}, set by the bot
+
+
+async def _extras(source, sym: str, fund: dict, holding: dict | None) -> dict:
+    """Market/sector mood, delivery %, company numbers, results date and the tree model. Each one
+    is optional: if a source fails, that signal simply doesn't count."""
+    from . import events, pool, signals, trees
+
+    async def safe(coro, t=25):
+        try:
+            return await asyncio.wait_for(coro, t)
+        except Exception:  # noqa: BLE001
+            return None
+    mk, sec, ev = await asyncio.gather(safe(signals.market_mood(source)), safe(signals.sector_mood(source, sym)),
+                                       safe(events.get(source, sym)))
+    parts, reasons, out = {}, [], {"market": mk, "sector": sec}
+    if mk or sec:
+        m = (mk or {}).get("score", 0) * 0.5 + (sec or {}).get("score", 0) * (0.5 if mk else 1.0)
+        parts["market"] = max(-1.5, min(1.5, m))
+        if mk:
+            reasons.append(f"Market (Nifty 50) mood: {mk['word']} ({mk['r20']:+.1f}% in a month)")
+        if sec:
+            reasons.append(f"{sec['sector']} sector mood: {sec['word']} ({sec['r20']:+.1f}% in a month)")
+    q = signals.quality(fund)
+    out["quality"] = q
+    if q:
+        parts["quality"] = q["score"] * 0.5
+        reasons.append("Company numbers: " + ", ".join(q["why"]))
+    d = signals.delivery_signal(signals.delivery_cached(), sym)
+    out["delivery"] = d
+    if d:
+        parts["delivery"] = float(d["score"])
+        reasons.append(f"Delivery {d['pct']:.0f}% of traded shares (usual {d['avg']:.0f}%): {d['word']}")
+    if ev:
+        now = time.time()
+        soon = [t for t in ev.get("earnings") or [] if now - 86400 <= t <= now + 3.5 * 86400]
+        if soon:
+            out["results_in"] = max(0, int((soon[0] - now) // 86400 + 1))
+    if trees.ready():
+        try:
+            days, nifty = await asyncio.gather(pool.daily(source, sym), pool.daily(source, "^NSEI"))
+            st = trees.score(days, nifty)
+        except Exception:  # noqa: BLE001
+            st = None
+        out["setup"] = st
+        if st and st["trusted"]:
+            parts["setup"] = 1.0 if st["liked"] else -0.5 if st["decile"] <= 3 else 0.0
+            if st.get("hit") is not None:
+                reasons.append(f"Trade-setup model: in past setups like this the target was hit first "
+                               f"{st['hit'] * 100:.0f}% of the time")
+    out["parts"], out["reasons"] = parts, reasons
+    return out
 
 
 def _round_price(x: float) -> float:
@@ -296,7 +367,9 @@ def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: 
         return f"{v:+.1f}" if v else "0"
     ai_name = ("AI team (RNN+LSTM+GRU)" if ai and ai.get("team") else
                f"AI model ({ai['best']})" if ai and ai.get("ok") and ai.get("trusted") else "AI models")
-    names = [("analysts", "Analysts"), ("trend", "Price trend"), ("news", "News mood"), ("ai", ai_name)]
+    names = [("analysts", "Analysts"), ("trend", "Price trend"), ("news", "News mood"),
+             ("market", "Market & sector"), ("quality", "Company numbers"), ("delivery", "Delivery %"),
+             ("setup", "Trade-setup model"), ("ai", ai_name)]
     if llm.enabled() or (claude and not claude.get("error")):
         names.append(("claude", "Claude"))
     out = []
@@ -315,6 +388,10 @@ def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: 
                 note = f" ({claude['error']})"
             else:
                 note = " (off)" if not llm.enabled() else " (not asked yet)"
+        if key in ("market", "quality", "delivery", "setup") and not v:
+            continue
+        if WEIGHTS.get(key, 1.0) != 1.0 and v:
+            note += f" (×{WEIGHTS[key]:.2f} from its track record)"
         out.append(f"{label}: {pts(v)}{note}")
     out.append(f"Total {score:+.1f} → {verdict} (BUY at +3 or more, SELL at -2 or less, HOLD in between)")
     return out

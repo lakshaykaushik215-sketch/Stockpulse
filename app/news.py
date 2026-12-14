@@ -30,9 +30,11 @@ async def news_for(sym: str, name: str = "", limit: int = 8) -> list[dict]:
         root = ET.fromstring(r.content)
     except Exception as e:  # noqa: BLE001
         log.warning("news %s failed: %s", sym, e)
-        return hit[1][:limit] if hit else []
-    items = []
-    for it in root.iter("item"):
+        if hit:
+            return hit[1][:limit]
+        root = None
+    items = await _filings(sym)
+    for it in (root.iter("item") if root is not None else []):
         title = (it.findtext("title") or "").strip()
         src = it.findtext("source") or ""
         if src and title.endswith(" - " + src):
@@ -47,6 +49,17 @@ async def news_for(sym: str, name: str = "", limit: int = 8) -> list[dict]:
     items.sort(key=lambda x: -x["ts"])
     _cache[key] = (time.time(), items)
     return items[:limit]
+
+
+async def _filings(sym: str) -> list[dict]:
+    """Official NSE company announcements, added to the news when NSE answers (best effort)."""
+    import asyncio
+    from . import signals
+    try:
+        return list(await asyncio.wait_for(signals.announcements(sym), 10))
+    except Exception:  # noqa: BLE001
+        signals.nse_down()
+        return []
 
 
 def ago(ts: float) -> str:

@@ -180,6 +180,7 @@
 
   <nav class="quick">
     <a href="#holdings-card">💡 Advice</a>
+    <a href="#buynow-card">🎯 Buy now?</a>
     <a href="#picks-card">🌅 Today's picks</a>
     <a href="#plans-card">🛑 Stop loss</a>
     <a href="#score-card">📊 Scorecard</a>
@@ -255,6 +256,10 @@
   <div style="display:grid; gap:16px; align-content:start; min-width:0">
     <section class="card detail" id="detail">
       <div class="empty">Pick a stock from your holdings, watchlist, the ticker or search.</div>
+    </section>
+    <section class="card" id="buynow-card">
+      <h2>🎯 Buy now? <small>only when the signals agree</small></h2>
+      <div id="buynow"><div class="empty">Loading…</div></div>
     </section>
     <section class="card" id="picks-card">
       <h2>🌅 Today's picks <small>strong for 5 days</small></h2>
@@ -573,6 +578,23 @@ async function loadPicks() {
     + `<div class="fine">Checked ${p.checked} stocks. Tap one for its full advice.</div>`
     : `<div class="empty">No stock passed every 5-day check today. Waiting is fine on days like this.</div>`;
 }
+async function loadBuyNow(run) {
+  const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
+  if (run) $("buynow").innerHTML = `<div class="empty">Checking about 90 stocks: chart, trade-setup model, market, sector, news, company numbers and results dates…</div>`;
+  let b;
+  try { b = await api("/api/buynow" + (run ? "?run=1" : "")); } catch { $("buynow").innerHTML = `<div class="empty">Couldn't check right now.</div>`; return; }
+  const btn = `<div class="abtns"><button class="btn" id="buynow-run">🎯 ${b.ready ? "Check again" : "Check now"}</button></div>`;
+  if (!b.ready) { $("buynow").innerHTML = `<div class="muted">Finds a trade only when the signals agree, with a stop loss and a target at least 2× as far.</div>` + btn; return; }
+  const mk = b.market ? `<div class="muted">Market: ${esc(b.market.word)} (${b.market.r20 > 0 ? "+" : ""}${b.market.r20}% in a month) · checked ${b.checked} stocks</div>` : "";
+  const ideas = b.ideas.map((i) => `<div class="pick" data-sym="${esc(i.symbol)}">
+      <div><b>${esc(i.label)}</b>${i.held ? " <small>(you own it)</small>" : ""} <span class="pill up">reward ${i.plan.rr}× risk</span></div>
+      <div style="font-size:13px">🛒 Buy near ${r(i.plan.entry)} · 🛑 Stop ${r(i.plan.stop)} (−${i.plan.risk_pct}%) · 🎯 Target ${r(i.plan.target)} (+${i.plan.reward_pct}%)</div>
+      <div class="muted" style="font-size:12.5px">✅ ${i.pro.map(esc).join(", ")}${i.con.length ? ` · ⚠️ ${i.con.map(esc).join(", ")}` : ""}${i.hit != null ? ` · past setups hit target ${Math.round(i.hit * 100)}%` : ""}</div></div>`).join("");
+  const none = b.ideas.length ? "" : `<div class="todo">⏸ No trade today</div><div class="muted">${esc(b.why_none || "")}</div>`
+    + (b.rejected.length ? `<ul class="facts">${b.rejected.map((x) => `<li>${esc(x.symbol.replace(/\.(NS|BO)$/, ""))}: ${esc(x.why)}</li>`).join("")}</ul>` : "");
+  $("buynow").innerHTML = mk + ideas + none + btn + `<div class="fine">Ideas, not guarantees. Always place the stop loss.</div>`;
+}
+document.addEventListener("click", (e) => { if (e.target && e.target.id === "buynow-run") loadBuyNow(1); });
 async function loadScore() {
   let s;
   try { s = await api("/api/scorecard"); } catch { $("score").innerHTML = `<div class="empty">Couldn't load.</div>`; return; }
@@ -591,7 +613,7 @@ async function loadScore() {
       ${(pr.closed_list || []).map((c) => `<li>${c.pnl > 0 ? "🟢" : "🔴"} ${esc(c.sym.replace(/\.(NS|BO)$/, ""))} ${r(c.buy)} → ${r(c.sell)}: ${c.pnl >= 0 ? "+" : "−"}${r(Math.abs(c.pnl))} (${esc(c.reason)})</li>`).join("")}</ul>
       <div class="abtns"><button class="btn ghost" data-practice="reset">♻️ Start again</button><button class="btn ghost" data-practice="off">⏹ Stop</button></div>`;
   } else {
-    h += `<div class="muted">Follows the morning picks with ₹1,00,000 of pretend money, with the same stop losses, and broker charges taken off. Nothing real is bought or sold.</div>
+    h += `<div class="muted">Follows the "Buy now?" trade ideas with ₹1,00,000 of pretend money, with the same stop losses, and broker charges taken off. Nothing real is bought or sold.</div>
       <div class="abtns"><button class="btn" data-practice="on">▶️ Start practice</button></div>`;
   }
   $("score").innerHTML = h;
@@ -759,6 +781,9 @@ function startDemo() {
     if (u.pathname.startsWith("/api/takehome/")) { const s = norm(seg), h = holdings[s], p = Q[s].price, value = h.qty * p, gross = value - h.qty * h.avg;
       const ch = { total: Math.round(value * 0.001) + value * 0.00004 + 15.34, source: "estimate" }, tax = Math.max(0, gross - ch.total) * 0.208;
       return { qty: h.qty, value, gross, charges: ch, tax, net: gross - ch.total - tax, cash: value - ch.total, broker_name: "Zerodha" }; }
+    if (u.pathname === "/api/buynow") { const p = Q["ICICIBANK.NS"].price; return { ready: true, checked: 88, market: { word: "positive", r20: 2.1 }, rejected: [],
+        ideas: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", held: false, hit: 0.41, pro: ["price trend", "market & sector", "news", "trade-setup model"], con: [],
+          plan: { entry: p, stop: +(p * 0.97).toFixed(2), target: +(p * 1.065).toFixed(2), risk_pct: 3.0, reward_pct: 6.5, rr: 2.2 } }] }; }
     if (u.pathname === "/api/picks") return { ready: true, day: "demo", checked: 62, buys: [
         { symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, r5: 0.037, up_days: 4, stop: Q["ICICIBANK.NS"].price * 0.965, lo: Q["ICICIBANK.NS"].price * 0.97, hi: Q["ICICIBANK.NS"].price * 1.035, ai: 0.56, trend: "up", support: Q["ICICIBANK.NS"].price * 0.95 },
         { symbol: "BHARTIARTL.NS", label: "BHARTIARTL", price: Q["BHARTIARTL.NS"].price, r5: 0.021, up_days: 3, stop: Q["BHARTIARTL.NS"].price * 0.96, lo: Q["BHARTIARTL.NS"].price * 0.975, hi: Q["BHARTIARTL.NS"].price * 1.03, ai: 0.53, trend: "up", resistance: Q["BHARTIARTL.NS"].price * 1.02 }] };
@@ -773,12 +798,12 @@ function startDemo() {
   } };
   const b = $("banner"); b.style.display = "block";
   b.innerHTML = "<b>Demo preview:</b> these are simulated prices and holdings. Run the StockPulse app on your computer to see your real portfolio with live NSE/BSE prices.";
-  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadScore(); select("RELIANCE.NS");
+  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadScore(); select("RELIANCE.NS");
 }
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
 </script>
 </body>
 </html>

@@ -82,7 +82,8 @@ class MockSource(PriceSource):
         return {"rec_key": random.choice(["buy", "hold", "strong_buy", "underperform"]),
                 "rec_mean": round(random.uniform(1.5, 3.6), 1), "target": price * random.uniform(0.9, 1.3),
                 "analysts": random.randint(5, 40), "pe": random.uniform(10, 60),
-                "high52": price * 1.2, "low52": price * 0.75, "revenue_growth": 0.1, "earnings_growth": 0.05}
+                "high52": price * 1.2, "low52": price * 0.75, "revenue_growth": 0.1, "earnings_growth": 0.05,
+                "roe": 0.18, "debt_to_equity": 40.0, "margin": 0.12}
 
     async def intraday(self, symbol):
         q = self.state.get(symbol)

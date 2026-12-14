@@ -96,6 +96,7 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /aimodels — how the AI team (RNN, LSTM and GRU together) did in testing
 /scorecard — was the advice right? Each piece of advice is checked a week later (also sent every Sunday at 10 AM)
 /practice — try the morning picks with pretend money first (₹1,00,000, nothing real is traded)
+/buynow — "Buy now?": a trade only when the signals agree, with entry, stop loss and target (reward at least 2× the risk), or "no trade today"
 /picks — today's buy ideas (strong for the last 5 days, checked by the AI team) and your weak stocks. Sent every trading day at 8:45 AM; <code>/picks off</code> to stop
 You also get a morning brief at 8:50 AM on trading days (yesterday's result, today's events, stop losses that are close, SIPs, news), and a message if the view on a stock you hold changes.
 
@@ -116,13 +117,13 @@ You also get automatic alerts when a holding moves sharply, when a price alert h
 Your portfolio is private: other people using this bot can't see it."""
 
 
-MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["🔍 Find stock", "➕ Add stock"],
-             ["💸 Sell now?", "🛑 Stop loss"], ["🌅 Today's picks", "⚙️ More"]]
+MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["🎯 Buy now?", "🌅 Today's picks"],
+             ["🔍 Find stock", "➕ Add stock"], ["💸 Sell now?", "🛑 Stop loss"], ["⚙️ More"]]
 MENU_ACTIONS = {"📊 Portfolio": "/portfolio", "💡 Advice": "/advice", "📈 Market": "/market", "📰 News": "/news",
                 "🔍 Find stock": "ask:find", "➕ Add stock": "ask:add", "📅 Events": "/events",
                 "📉 Growth": "/growth", "🔔 Alerts": "/alerts", "⚙️ More": "/more",
                 "👁 Watchlist": "/watchlist", "💸 Sell now?": "/sellnow", "🛑 Stop loss": "/plans",
-                "🌅 Today's picks": "/picks"}
+                "🌅 Today's picks": "/picks", "🎯 Buy now?": "/buynow"}
 ASK_PROMPTS = {
     "find": ("🔍 Type a stock name or symbol, like <code>Reliance</code> or <code>TCS</code>", "/p "),
     "add": ("➕ Send the stock, quantity and buy price, like <code>INFY 10 1500</code>.\n"
@@ -260,13 +261,15 @@ class Bot:
         self.username = me.get("username", "")
         log.info("Telegram bot @%s running. Open it in Telegram and send /start", self.username)
         await self.restore_backup()
+        from . import analysis
+        analysis.WEIGHTS.update(self.store.root.get("signal_weights") or {})
         self.store.on_change = self.schedule_backup
         await self.call("setMyCommands", commands=[
             {"command": c, "description": d} for c, d in [
                 ("menu", "Show the buttons"), ("portfolio", "My stocks and profit"),
                 ("advice", "Buy, hold or sell?"), ("p", "Price of a stock: /p RELIANCE"),
                 ("sellnow", "Real profit if I sell now"), ("plans", "Stop loss and targets"),
-                ("picks", "Today's buy ideas"), ("more", "Everything else"), ("help", "All commands")]])
+                ("buynow", "Should I buy now? Trade plan"), ("picks", "Today's buy ideas"), ("more", "Everything else"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
         asyncio.create_task(self.scheduler())
         asyncio.create_task(self.ai_warmup())
@@ -377,7 +380,7 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/buynow": self.c_buynow,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -1734,6 +1737,16 @@ class Bot:
                           ("  ✅ Good enough: it now widens or narrows your next-week ranges and stop losses."
                            if mv["trusted"] else
                            "  Not clearly better yet, so ranges still come from each stock's usual move. Retested every morning.")]
+            from . import trees
+            tr = trees.report()
+            if tr:
+                lines += ["", "<b>🌳 Trade-setup model</b> (decision trees: will the target be hit before the stop loss?)",
+                          f"  Tested on {tr['test']:,} past setups it never saw. Its favourite 20% hit the target first "
+                          f"<b>{tr['top_hit'] * 100:.0f}%</b> of the time vs {tr['base_hit'] * 100:.0f}% for all setups.",
+                          ("  ✅ Clearly better than chance, so it counts in the advice and in /buynow."
+                           if tr["trusted"] else
+                           "  Not clearly better than chance yet, so it doesn't count. Retested every day."),
+                          "  Looks most at: " + ", ".join(tr.get("top_features", [])[:4])]
             rows = []
             for s in syms[:20]:
                 v = await pool.view_for(self.engine.source, s)
@@ -1828,6 +1841,15 @@ class Bot:
                 await pool.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
             except Exception:  # noqa: BLE001
                 log.exception("team AI training")
+            from . import signals, trees
+            try:
+                await trees.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
+            except Exception:  # noqa: BLE001
+                log.exception("tree model training")
+            try:
+                await asyncio.wait_for(signals.delivery_history(), 300)
+            except Exception:  # noqa: BLE001
+                log.info("NSE delivery data not available right now")
             for s in syms:
                 if pool.ready():
                     break                    # the team AI covers every stock; no need for one model per stock
@@ -1891,6 +1913,18 @@ class Bot:
                              f"{rupees(r['now'])} ({r['move'] * 100:+.1f}%)")
             if n:
                 lines.append(f"<i>Nifty today {n.change_pct:+.2f}%</i>")
+        hits = tracker.signal_hits([e for u in self.store.root["users"].values() for e in u.get("advice_log", [])])
+        if hits:
+            from . import analysis
+            names = {"analysts": "Analysts", "trend": "Price trend", "news": "News", "market": "Market & sector",
+                     "quality": "Company numbers", "delivery": "Delivery %", "setup": "Trade-setup model",
+                     "ai": "AI team", "claude": "Claude"}
+            rows = [f"{names.get(k, k)} {r}/{n}" + (f" (now ×{analysis.WEIGHTS[k]:.2f})" if k in analysis.WEIGHTS else "")
+                    for k, (r, n) in sorted(hits.items(), key=lambda x: -x[1][1])]
+            lines.append("\n<b>🧠 Which signals were right</b> (all users' advice, direction a week later)")
+            lines.append(" · ".join(rows))
+            lines.append(f"<i>After {tracker.MIN_JUDGED} checked calls, a signal that is right more often counts more "
+                         "(up to 1.5×) and one that is often wrong counts less (down to 0.5×).</i>")
         pr = d.get("practice") or {}
         if pr.get("on"):
             sm = tracker.summary(pr, await self._prices(list(pr.get("open", {}))))
@@ -1915,6 +1949,7 @@ class Bot:
         if not d.get("advice_log") and not (d.get("practice") or {}).get("on"):
             return
         d["scorecard_sent"] = f"{now:%Y-%m-%d}"
+        self.learn_weights()
         await self.send(self.store.chat_id, await self.scorecard_text(),
                         buttons=[[("🎮 Practice mode", "/practice"), ("💡 Advice", "/advice")]])
 
@@ -1931,10 +1966,10 @@ class Bot:
     async def practice_text(self) -> tuple[str, list]:
         pr = tracker.practice(self.store.data)
         if not pr.get("on"):
-            return ("<b>🎮 Practice mode</b>\nTry the morning picks with pretend money before using real money.\n\n"
+            return ("<b>🎮 Practice mode</b>\nTry the \"Buy now?\" trade ideas with pretend money before using real money.\n\n"
                     f"• You start with {rupees(tracker.START_CASH)} of pretend money.\n"
-                    f"• Each morning at about 9:20 AM it buys each pick for up to {rupees(tracker.PER_PICK)}.\n"
-                    "• It sells at the pick's stop loss, at the top of its range, or after 5 trading days.\n"
+                    f"• Each morning at about 9:20 AM it buys each trade idea for up to {rupees(tracker.PER_PICK)}.\n"
+                    "• It sells at the idea's stop loss, at its target, or after 5 trading days.\n"
                     "• Broker charges are taken off, like a real trade. Nothing real is bought or sold.",
                     [[("▶️ Start practice", "/practice on")]])
         prices = await self._prices(list(pr["open"]))
@@ -1990,7 +2025,6 @@ class Bot:
         await self.engine.get("^NSEI")
         if not self.market_traded_today():
             return
-        from . import picks
         msgs = []
         prices = await self._prices(list(pr.get("open", {})))
         for sym, reason in tracker.exits(pr, prices):
@@ -2002,21 +2036,23 @@ class Bot:
         if pr.get("bought_day") != bkey:
             pr["bought_day"] = bkey
             try:
-                pk = await picks.compute(self.engine.source, self._universe_extra())
+                tf = await self.trade_ideas()
             except Exception:  # noqa: BLE001
-                log.exception("practice picks")
-                pk = {"buys": []}
-            for w in pk.get("buys", []):
-                q = await self.engine.get(w["symbol"])
+                log.exception("practice trade ideas")
+                tf = {"ideas": []}
+            if not tf.get("ideas"):
+                msgs.append("🎯 No trade today: no stock passed every check, so nothing was bought.")
+            for idea in tf.get("ideas", []):
+                q = await self.engine.get(idea["symbol"])
                 if not q or not q.price:
                     continue
-                p = picks.plan(w)
-                base = w["price"] or q.price            # plan levels as % of the pick's price, applied to today's price
-                stop = q.price * min(max(p["stop"] / base, 0.9), 0.98)
-                target = q.price * max(min(p["hi"] / base, 1.15), 1.02)
-                t = tracker.buy(pr, w["symbol"], q.price, stop, target, self._fees(True))
+                p = idea["plan"]
+                base = p["entry"] or q.price             # plan levels as % of the plan's price, applied to today's price
+                stop = q.price * p["stop"] / base
+                target = q.price * p["target"] / base
+                t = tracker.buy(pr, idea["symbol"], q.price, stop, target, self._fees(True))
                 if t:
-                    msgs.append(f"🛒 Bought {t['qty']} {display_symbol(w['symbol'])} at {rupees(t['price'])} "
+                    msgs.append(f"🛒 Bought {t['qty']} {display_symbol(idea['symbol'])} at {rupees(t['price'])} "
                                 f"(stop {rupees(t['stop'])}, sell at {rupees(t['target'])})")
         self.store.save()
         if msgs:
@@ -2180,6 +2216,103 @@ class Bot:
             bits.append(f"support {rupees(cc['support'])}")
         return "\n    📚 Chart: " + ", ".join(bits)
 
+    # ---------- "Buy now?" trade finder ----------
+    async def trade_ideas(self) -> dict:
+        from . import picks, tradefinder
+        syms = list(dict.fromkeys(picks.UNIVERSE + self._universe_extra()
+                                  + [s for s in self.store.watchlist if s.endswith((".NS", ".BO"))]))
+        held = set(self.store.holdings)
+        tf = await tradefinder.find(self.engine.source, self.engine.get, syms, held)
+        for idea in tf["ideas"]:                    # every idea goes on the scorecard
+            try:
+                tracker.log_advice(self.store.data, idea["symbol"], "BUY", idea["plan"]["entry"],
+                                   rng=(idea["plan"]["stop"], idea["plan"]["target"]))
+            except Exception:  # noqa: BLE001
+                log.exception("log trade idea")
+        return tf
+
+    def trade_lines(self, tf: dict, full: bool = True) -> tuple[list[str], list]:
+        lines, btns = [], []
+        mk = tf.get("market")
+        if mk and full:
+            lines.append(f"Market (Nifty 50): {mk['word']}, {mk['r20']:+.1f}% in a month")
+        if not tf["ideas"]:
+            lines.append(f"\n⏸ <b>No trade today.</b> {tf.get('why_none') or ''}")
+            if full and tf.get("rejected"):
+                lines.append("Closest ones and why they were skipped:")
+                for r in tf["rejected"][:4]:
+                    lines.append(f"• {display_symbol(r['symbol'])}: {r['why']}")
+            return lines, btns
+        for i, idea in enumerate(tf["ideas"], 1):
+            p, sym = idea["plan"], idea["symbol"]
+            lines.append(f"\n{i}. <b>{display_symbol(sym)}</b>" + (" (you own it)" if idea["held"] else "")
+                         + f"\n   🛒 Buy near {rupees(p['entry'])}"
+                         + f"\n   🛑 Stop loss {rupees(p['stop'])} (−{p['risk_pct']:.1f}%)"
+                         + f"\n   🎯 Target {rupees(p['target'])} (+{p['reward_pct']:.1f}%) · reward {p['rr']:.1f}× the risk"
+                         + ("\n   ⏱ Usually within 2 weeks; if neither is hit by then, review it" if full else ""))
+            if full:
+                lines.append(f"   ✅ Agree: {', '.join(idea['pro'])}"
+                             + (f"\n   ⚠️ Against: {', '.join(idea['con'])}" if idea["con"] else ""))
+                if idea.get("hit") is not None:
+                    lines.append(f"   📊 Past setups like this hit the target first {idea['hit'] * 100:.0f}% of the time")
+            btns.append([(f"🛑 Plan {display_symbol(sym)}"[:24], f"/stoploss {sym} {p['stop']:.2f}"),
+                         (f"🎯 Target {rupees(p['target'])}"[:24], f"/target {sym} {p['target']:.2f}"),
+                         ("💡 Why", f"why:{sym}")])
+        return lines, btns
+
+    async def c_buynow(self, chat_id, args):
+        from . import tradefinder
+        if args:
+            sym, q = await self._resolve(chat_id, args)
+            if not q:
+                return
+            from . import analysis
+            a = await analysis.analyse(self.engine.source, q, self.store.holdings.get(sym))
+            pro, con = tradefinder.agreement(a)
+            ch = a.get("chart") or {}
+            pl = tradefinder.plan(q.price, ch, a.get("setup"), 0.02)
+            lines = [f"<b>🎯 Buy {display_symbol(sym)} now?</b> {rupees(q.price)}"]
+            ok = (a["verdict"] == "BUY" and len(pro) >= 3 and len(con) <= 1 and pl and not pl.get("rejected"))
+            if a.get("gate"):
+                lines.append("⏸ <b>Wait.</b> " + a["gate"])
+            elif ok:
+                lines.append(f"✅ <b>Yes, signals agree.</b>\n🛒 Buy near {rupees(pl['entry'])}\n"
+                             f"🛑 Stop loss {rupees(pl['stop'])} (−{pl['risk_pct']:.1f}%)\n"
+                             f"🎯 Target {rupees(pl['target'])} (+{pl['reward_pct']:.1f}%), reward {pl['rr']:.1f}× the risk")
+            else:
+                why = (pl or {}).get("rejected") or (f"only {len(pro)} signals for it and {len(con)} against"
+                                                     if len(pro) < 3 or len(con) > 1 else f"advice is {a['verdict']}")
+                lines.append(f"⏸ <b>Not now.</b> {why}.")
+            lines.append(f"For: {', '.join(pro) or 'none'}" + (f"\nAgainst: {', '.join(con)}" if con else ""))
+            btns = [[("💡 Full reasons", f"why:{sym}"), ("🔔 Watch", f"/watch {sym}")]]
+            if ok:
+                btns.insert(0, [(f"🛑 Stop {rupees(pl['stop'])}", f"/stoploss {sym} {pl['stop']:.2f}"),
+                                (f"🎯 Target {rupees(pl['target'])}", f"/target {sym} {pl['target']:.2f}")])
+            return await self.send(chat_id, "\n".join(lines), buttons=btns)
+        note = await self.send(chat_id, "🎯 Checking about 90 stocks: chart, trade-setup model, market, sector, news, "
+                                        "company numbers and results dates… this can take a minute.")
+        tf = await self.trade_ideas()
+        self.store.save()
+        lines, btns = self.trade_lines(tf)
+        head = [f"<b>🎯 Buy now?</b> · {datetime.now(IST).strftime('%a %d %b, %I:%M %p')}",
+                f"<i>Checked {tf['checked']} stocks. A trade is shown only when the signals agree and the "
+                "target is at least 2× as far as the stop loss.</i>"]
+        if note:
+            await self.call("deleteMessage", chat_id=chat_id, message_id=note["message_id"])
+        foot = ["\n<i>Ideas, not guarantees: always place the stop loss. Check one stock: /buynow TCS</i>"]
+        btns.append([("🎮 Practice with pretend money", "/practice"), ("📊 Scorecard", "/scorecard")])
+        await self.send(chat_id, "\n".join(head + lines + foot), buttons=btns[:8])
+
+    def learn_weights(self):
+        """Signals that were right more often on the scorecard count a bit more (0.5× to 1.5×)."""
+        from . import analysis
+        entries = [e for u in self.store.root["users"].values() for e in u.get("advice_log", [])]
+        w = tracker.signal_weights(entries)
+        if w:
+            self.store.root["signal_weights"] = w
+            analysis.WEIGHTS.clear()
+            analysis.WEIGHTS.update(w)
+
     async def picks_text(self, uid=None) -> tuple[str, list]:
         from . import picks
         pk = await picks.compute(self.engine.source, self._universe_extra())
@@ -2234,6 +2367,14 @@ class Bot:
                     btns.append([(f"🛑 Stop {display_symbol(w['symbol'])} at {rupees(stop_at)}"[:30],
                                   f"/stoploss {w['symbol']} {stop_at:.2f}"),
                                  ("💸 If I sell now", f"/sellnow {w['symbol']}")])
+        try:
+            tf = await self.trade_ideas()
+            tl, tb = self.trade_lines(tf, full=False)
+            lines.append("\n<b>🎯 Trade plan for today</b> (only when the signals agree)")
+            lines += tl
+            btns = tb + btns
+        except Exception:  # noqa: BLE001
+            log.exception("trade ideas in picks")
         res = await picks.results(self.engine.source, log_, picks._today())
         if res:
             lines.append(f"\n📊 Picks from {res['day']}: {res['avg'] * 100:+.1f}% on average, {res['up']} of {res['n']} up"
@@ -2307,7 +2448,7 @@ class Bot:
     def _log_advice(self, sym: str, label: str, price: float, a: dict | None = None):
         try:
             wk = ((a or {}).get("outlook") or {}).get("week")
-            tracker.log_advice(self.store.data, sym, label, price, rng=wk)
+            tracker.log_advice(self.store.data, sym, label, price, rng=wk, parts=(a or {}).get("parts"))
         except Exception:  # noqa: BLE001
             log.exception("advice log")
 

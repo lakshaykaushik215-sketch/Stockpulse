@@ -212,6 +212,25 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                         "resistance": cc.get("resistance"), "support": cc.get("support")})
         return {"ready": True, "day": pk["day"], "checked": pk.get("checked"), "buys": out}
 
+    @app.get("/api/buynow")
+    async def api_buynow(run: int = 0):
+        """'Buy now?' trade ideas. Without run=1 it only returns the last result (no waiting)."""
+        from . import picks, tradefinder
+        hit = tradefinder._cache.get("last")
+        if run:
+            syms = list(dict.fromkeys(picks.UNIVERSE + [s for s in store.watchlist if s.endswith((".NS", ".BO"))]
+                                      + [s for s in store.holdings if s.endswith((".NS", ".BO"))]))
+            tf = await tradefinder.find(engine.source, engine.get, syms, set(store.holdings))
+            at = time.time()
+        elif hit:
+            at, tf = hit[0], hit[2]
+        else:
+            return {"ready": False}
+        ideas = [{"symbol": i["symbol"], "label": display_symbol(i["symbol"]), "plan": i["plan"], "pro": i["pro"],
+                  "con": i["con"], "hit": i["hit"], "held": i["held"]} for i in tf["ideas"]]
+        return {"ready": True, "at": at, "checked": tf["checked"], "ideas": ideas, "why_none": tf.get("why_none"),
+                "rejected": tf.get("rejected", [])[:4], "market": tf.get("market")}
+
     @app.get("/api/export.xlsx")
     async def api_export():
         from fastapi import Response

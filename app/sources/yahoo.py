@@ -281,7 +281,10 @@ class YahooSource(PriceSource):
                 "high52": raw("summaryDetail", "fiftyTwoWeekHigh"),
                 "low52": raw("summaryDetail", "fiftyTwoWeekLow"),
                 "revenue_growth": raw("financialData", "revenueGrowth"),
-                "earnings_growth": raw("financialData", "earningsGrowth")}
+                "earnings_growth": raw("financialData", "earningsGrowth"),
+                "roe": raw("financialData", "returnOnEquity"),
+                "debt_to_equity": raw("financialData", "debtToEquity"),
+                "margin": raw("financialData", "profitMargins")}
 
     async def profile(self, symbol):
         crumb = await self._get_crumb()

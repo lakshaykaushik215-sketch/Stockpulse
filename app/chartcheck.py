@@ -125,6 +125,43 @@ def check(days: list, price: float, verdict: str | None = None, outlook: dict | 
                                  if acc else ""),
                       "source": f"daily volumes up to {_day(ts[-1])}"})
 
+    # 4b. weekly levels: the same turning points on a weekly chart are slower but stronger
+    weekly = _weekly(ts, c)
+    w_sup = w_res = None
+    if len(weekly[1]) >= 30:
+        wl = _levels(_swings(weekly[0], weekly[1], look=104, k=2), tol=0.025)
+        ws = [l for l in wl if l[0] < price * 0.99]
+        wr = [l for l in wl if l[0] > price * 1.01]
+        w_sup = max(ws, key=lambda l: l[0]) if ws else None
+        w_res = min(wr, key=lambda l: l[0]) if wr else None
+        txt = []
+        if w_sup:
+            txt.append(f"support {_r(w_sup[0])} ({(w_sup[0] / price - 1) * 100:+.1f}%)")
+        if w_res:
+            txt.append(f"resistance {_r(w_res[0])} ({(w_res[0] / price - 1) * 100:+.1f}%)")
+        if txt:
+            facts.append({"text": "Weekly chart: " + ", ".join(txt),
+                          "source": "weekly turning points of the last 2 years"})
+
+    # 4c. breakout or breakdown today: real ones come with clearly higher volume
+    breakout = None
+    if len(c) > 25 and sum(v[-21:-1]):
+        prev_hi, prev_lo = max(c[-21:-1]), min(c[-21:-1])
+        vx = v[-1] / (sum(v[-21:-1]) / 20)
+        if c[-1] > prev_hi * 1.003 or c[-1] < prev_lo * 0.997:
+            up = c[-1] > prev_hi
+            breakout = {"dir": "up" if up else "down", "real": vx >= 1.5, "vol": round(vx, 1),
+                        "level": round(prev_hi if up else prev_lo, 2)}
+            word = "Broke above its 20-day high" if up else "Broke below its 20-day low"
+            facts.append({"text": f"{word} ({_r(breakout['level'])}) on {vx:.1f}× usual volume: "
+                                  + ("a real move, many traders took part" if vx >= 1.5 else
+                                     "weak volume, such moves often fail and come back"),
+                          "source": f"close and volume on {_day(ts[-1])} vs the 20 days before"})
+            checks.append({"ok": vx >= 1.5, "text": ("Breakout backed by volume" if vx >= 1.5 else
+                                                     "Breakout without volume: could be a fake move") if up else
+                           ("Breakdown backed by heavy selling" if vx >= 1.5 else
+                            "Breakdown on light volume: may bounce back")})
+
     # 5. checks: does the advice fit the chart?
     block = strong_res or resistance
     lean = None
@@ -177,7 +214,23 @@ def check(days: list, price: float, verdict: str | None = None, outlook: dict | 
     return {"facts": facts, "checks": checks, "trend": trend, "stop": stop,
             "support": round((strong_sup or support)[0], 2) if (strong_sup or support) else None,
             "resistance": round((strong_res or resistance)[0], 2) if (strong_res or resistance) else None,
-            "agree": agree, "against": against, "as_of": _day(ts[-1])}
+            "agree": agree, "against": against, "as_of": _day(ts[-1]),
+            "w_support": round(w_sup[0], 2) if w_sup else None,
+            "w_resistance": round(w_res[0], 2) if w_res else None, "breakout": breakout}
+
+
+def _weekly(ts, c):
+    """Last close of each week."""
+    wts, wc, last = [], [], None
+    for t, x in zip(ts, c):
+        wk = datetime.fromtimestamp(t, IST).isocalendar()[:2]
+        if wk == last:
+            wts[-1], wc[-1] = t, x
+        else:
+            wts.append(t)
+            wc.append(x)
+            last = wk
+    return wts, wc
 
 
 def short_lines(cc: dict, n=3) -> list[str]:
