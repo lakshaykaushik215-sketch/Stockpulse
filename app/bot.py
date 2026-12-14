@@ -99,6 +99,7 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /buynow — "Buy now?": a trade only when the signals agree, with entry, stop loss and target (reward at least 2× the risk), or "no trade today"
 /backtest — how the "Buy now?" rules did on the last 2 years of real prices
 /capital 200000 — your trading money, so "Buy now?" says how many shares to buy (about 1% risk per trade)
+/practice buy ICICIBANK — buy a stock with pretend money (add a number for shares); /practice sell ICICIBANK to sell
 /picks — today's buy ideas (strong for the last 5 days, checked by the AI team) and your weak stocks. Sent every trading day at 8:45 AM; <code>/picks off</code> to stop
 You also get a morning brief at 8:50 AM on trading days (yesterday's result, today's events, stop losses that are close, SIPs, news), and a message if the view on a stock you hold changes.
 
@@ -2020,8 +2021,68 @@ class Bot:
             pr["on"] = False
             self.store.save()
             return await self.send(chat_id, "⏹ Practice mode stopped. /practice on to start again.")
+        elif a in ("buy", "sell"):
+            return await self.practice_trade(chat_id, a, args[1:])
         text, btns = await self.practice_text()
         await self.send(chat_id, text, buttons=btns)
+
+    async def practice_trade(self, chat_id, action, args):
+        """/practice buy ICICIBANK [qty]  ·  /practice sell ICICIBANK (pretend money only)."""
+        pr = tracker.practice(self.store.data)
+        if not pr.get("on"):
+            tracker.start(self.store.data)
+            pr = tracker.practice(self.store.data)
+        if not args:
+            return await self.send(chat_id, f"Send like this: <code>/practice {action} ICICIBANK</code>"
+                                            + (" (add a number for the shares, like <code>/practice buy ICICIBANK 5</code>)"
+                                               if action == "buy" else ""))
+        qty = None
+        if action == "buy" and len(args) > 1 and args[-1].isdigit():
+            qty, args = int(args[-1]), args[:-1]
+        sym, q = await self._resolve(chat_id, args)
+        if not q:
+            return
+        if action == "sell":
+            if sym not in pr.get("open", {}):
+                return await self.send(chat_id, f"You don't hold {display_symbol(sym)} in practice. /practice to see the account.")
+            c = tracker.sell(pr, sym, q.price, "sold by you", self._fees(False))
+            self.store.save()
+            return await self.send(chat_id, f"🎮 Sold {c['qty']} {display_symbol(sym)} at {rupees(c['sell'])}: "
+                                            f"{'+' if c['pnl'] >= 0 else '−'}{rupees(abs(c['pnl']))} ({c['pct']:+.1f}%) after charges",
+                                   buttons=[[("🎮 Practice account", "/practice")]])
+        if sym in pr.get("open", {}):
+            return await self.send(chat_id, f"You already hold {display_symbol(sym)} in practice. /practice sell {display_symbol(sym)} first.")
+        from . import analysis, tradefinder
+        try:
+            a = await analysis.analyse(self.engine.source, q)
+        except Exception:  # noqa: BLE001
+            a = {}
+        pl = tradefinder.plan(q.price, a.get("chart"), a.get("setup"), 0.015) or {}
+        if pl.get("rejected") or not pl:
+            stop, target = q.price * 0.95, q.price * 1.10
+        else:
+            stop, target = pl["stop"], pl["target"]
+        if qty is None:
+            sz = tradefinder.size(q.price, stop, tracker.START_CASH, bool((a.get("fear") or {}).get("high")))
+            qty = (sz or {}).get("qty") or int(tracker.PER_PICK // q.price)
+        old = tracker.PER_PICK
+        tracker.PER_PICK = qty * q.price + 1
+        try:
+            t = tracker.buy(pr, sym, q.price, stop, target, self._fees(True))
+        finally:
+            tracker.PER_PICK = old
+        if not t:
+            return await self.send(chat_id, f"Not enough pretend cash for that ({rupees(pr.get('cash', 0))} left).")
+        self.store.save()
+        verdict = a.get("verdict")
+        await self.send(chat_id, f"🎮 <b>Practice buy:</b> {t['qty']} {display_symbol(sym)} at {rupees(t['price'])} "
+                                 f"({rupees(t['qty'] * t['price'])}, charges {rupees(t['fees'])})\n"
+                                 f"🛑 Stop loss {rupees(t['stop'])} · 🎯 Target {rupees(t['target'])}\n"
+                                 "It sells by itself at the stop loss, the target, or after 5 trading days. "
+                                 f"Sell earlier: <code>/practice sell {display_symbol(sym)}</code>"
+                                 + (f"\n💡 The bot's advice on it right now: {verdict}" if verdict else "")
+                                 + "\n<i>Pretend money only: nothing real is bought.</i>",
+                        buttons=[[("🎮 Practice account", "/practice"), ("💡 Why", f"why:{sym}")]])
 
     async def practice_job(self, sent: set):
         """Pretend buys of the morning picks at about 9:20, and pretend sells during the day."""
