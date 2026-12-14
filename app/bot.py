@@ -272,7 +272,8 @@ class Bot:
                 ("menu", "Show the buttons"), ("portfolio", "My stocks and profit"),
                 ("advice", "Buy, hold or sell?"), ("p", "Price of a stock: /p RELIANCE"),
                 ("sellnow", "Real profit if I sell now"), ("plans", "Stop loss and targets"),
-                ("buynow", "Should I buy now? Trade plan"), ("picks", "Today's buy ideas"), ("more", "Everything else"), ("help", "All commands")]])
+                ("buynow", "Should I buy now? Trade plan"), ("practice", "Practice with pretend money"),
+                ("picks", "Today's buy ideas"), ("type", "Examples of what you can just type"), ("more", "Everything else"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
         asyncio.create_task(self.scheduler())
         asyncio.create_task(self.ai_warmup())
@@ -364,7 +365,18 @@ class Bot:
             if not cmd.startswith("/"):
                 if len([ln for ln in text.splitlines() if ln.strip()]) > 1:   # a pasted list -> import
                     return await self.c_import(chat_id, [], text=text)
-                cmd, args = "/p", parts          # bare text like "reliance" -> quote
+                from . import intent
+                got = intent.parse(text)
+                if got:                          # plain words like "should i sell infy" -> /advice INFY
+                    cmd, args = got
+                else:
+                    t = intent._clean(text)
+                    if len(intent._numbers(t)) >= 2 and len(parts) <= 6:   # "infy 10 1500" -> add a holding
+                        return await self.c_import(chat_id, [], text=text)
+                    name = intent.stock_words(t)
+                    if not name:
+                        return await self.send(chat_id, self.TYPE_HINT, buttons=[[("❓ All commands", "/help")]])
+                    cmd, args = "/p", name.split()
             handler = {
                 "/start": self.c_help, "/help": self.c_help,
                 "/p": self.c_price, "/price": self.c_price, "/q": self.c_price,
@@ -388,19 +400,26 @@ class Bot:
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
                 "/updates": self.c_updates, "/highalert": self.c_highalert, "/highs": self.c_highs, "/movealert": self.c_movealert,
-                "/menu": self.c_menu, "/more": self.c_more, "/askalert": self.c_askalert,
+                "/menu": self.c_menu, "/type": self.c_type, "/examples": self.c_type, "/more": self.c_more, "/askalert": self.c_askalert,
                 "/status": self.c_status, "/connect": self.c_connect, "/link": self.c_connect, "/broker": self.c_connect,
                 "/linkangel": self.c_connect, "/disconnect": self.c_disconnect, "/unlinkangel": self.c_disconnect,
                 "/sync": self.c_sync, "/login": self.c_login,
                 "/cancel": self.c_cancel, "/invite": self.c_invite, "/users": self.c_users,
                 "/removeuser": self.c_removeuser, "/web": self.c_web, "/dashboard": self.c_web,
-            }.get(cmd)
+            }
+            self.COMMANDS = list(handler)
+            handler = handler.get(cmd)
             if cmd == "/linkangel":
                 args = ["angel"]
             if handler is self.c_import:
                 return await self.c_import(chat_id, args, text=text.split(None, 1)[1] if len(parts) > 1 else "")
             if handler is None:
-                await self.send(chat_id, "I don't know that command. Send /help to see them all.")
+                import difflib
+                near = difflib.get_close_matches(cmd, [c for c in self.COMMANDS], n=3, cutoff=0.6)
+                await self.send(chat_id, "I don't know that command." + (" Did you mean one of these?" if near else
+                                                                          " You can also just type what you want.\n\n" + self.TYPE_HINT),
+                                buttons=[[(c, (c + " " + " ".join(args)).strip()) for c in near]] if near else
+                                [[("❓ All commands", "/help")]])
             else:
                 await handler(chat_id, args)
         except Exception as e:  # noqa: BLE001
@@ -3028,11 +3047,16 @@ class Bot:
 
     async def c_help(self, chat_id, args):
         await self.send(chat_id, HELP, menu=True)
-        await self.send(chat_id, "👇 Use the buttons below, no need to type commands. Or just type a stock name.",
+        await self.send(chat_id, "👇 Use the buttons below, no need to remember commands.\n\n" + self.TYPE_HINT,
                         menu=True)
 
     async def c_menu(self, chat_id, args):
-        await self.send(chat_id, "👇 Menu", menu=True)
+        await self.send(chat_id, "👇 Tap a button, or just type what you want, like <code>should I sell infy</code>. "
+                                 "Send /type for more examples.", menu=True)
+
+    async def c_type(self, chat_id, args):
+        await self.send(chat_id, self.TYPE_HINT, buttons=[[("🎯 Buy now?", "/buynow"), ("💡 Advice", "/advice")],
+                                                          [("🎮 Practice", "/practice"), ("❓ All commands", "/help")]])
 
     async def c_more(self, chat_id, args):
         rows = [[("📊 Scorecard", "/scorecard"), ("🎮 Practice mode", "/practice")],
@@ -3113,9 +3137,23 @@ class Bot:
             await self.send(chat_id, f"Couldn't find <b>{html.escape(args[0])}</b>. Try /search {html.escape(args[0])}")
         return sym, q
 
+    TYPE_HINT = ("💬 <b>Just type what you want</b>, no commands needed. For example:\n"
+                 "• <code>should I sell infy</code>\n"
+                 "• <code>icici kharidu?</code> or <code>should I buy tcs</code>\n"
+                 "• <code>what should I buy today</code>\n"
+                 "• <code>practice buy icici 10</code> · <code>practice sell icici</code>\n"
+                 "• <code>stop loss tcs 3500</code> · <code>target infy 1800</code>\n"
+                 "• <code>how much will I get for itc</code>\n"
+                 "• <code>news reliance</code> · <code>my portfolio</code>\n"
+                 "• a stock name alone, like <code>tata motors</code>, for its price and buttons\n"
+                 "• <code>infy 10 1500</code> to add 10 shares bought at ₹1,500")
+
     def stock_buttons(self, sym: str) -> list:
         held = sym in self.store.holdings
-        return [[("💡 Buy/hold/sell?", f"/advice {sym}"), ("📰 News", f"/news {sym}")],
+        pr = self.store.data.get("practice") or {}
+        return [[("💡 Buy/hold/sell?", f"/advice {sym}"), ("🎯 Buy now?", f"/buynow {sym}")],
+                [("🎮 Practice buy", f"/practice buy {sym}") if sym not in pr.get("open", {}) else
+                 ("🎮 Practice sell", f"/practice sell {sym}"), ("📰 News", f"/news {sym}")],
                 [("🛑 Stop loss", f"/setlevel sl {sym}"), ("🎯 Target", f"/setlevel target {sym}")] if held else
                 [("🛒 Buy at price", f"/setlevel buy {sym}"), ("🛑 Stop loss", f"/setlevel sl {sym}")],
                 [("👁 Watch", f"/watch {sym}") if not held and sym not in self.store.watchlist else
