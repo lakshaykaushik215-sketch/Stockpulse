@@ -228,8 +228,18 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
             return {"ready": False}
         ideas = [{"symbol": i["symbol"], "label": display_symbol(i["symbol"]), "plan": i["plan"], "pro": i["pro"],
                   "con": i["con"], "hit": i["hit"], "held": i["held"]} for i in tf["ideas"]]
+        cap = float(store.settings.get("capital") or 100000)
+        nervous = bool((tf.get("fear") or {}).get("high"))
+        for i in ideas:
+            i["size"] = tradefinder.size(i["plan"]["entry"], i["plan"]["stop"], cap, nervous)
         return {"ready": True, "at": at, "checked": tf["checked"], "ideas": ideas, "why_none": tf.get("why_none"),
+                "capital": cap, "capital_set": bool(store.settings.get("capital")), "fear": tf.get("fear"),
                 "rejected": tf.get("rejected", [])[:4], "market": tf.get("market")}
+
+    @app.get("/api/backtest")
+    async def api_backtest():
+        from . import backtest
+        return {"report": backtest.report()}
 
     @app.get("/api/export.xlsx")
     async def api_export():

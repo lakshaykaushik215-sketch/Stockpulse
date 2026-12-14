@@ -146,7 +146,7 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
 
     # 3b. Market and sector mood, delivery %, company numbers, the tree model's setup score
     ex = await _extras(source, sym, fund, holding)
-    for k in ("market", "quality", "delivery", "setup"):
+    for k in ("market", "strength", "quality", "delivery", "setup"):
         parts[k] = ex["parts"].get(k, 0.0)
     reasons.extend(ex["reasons"])
 
@@ -239,7 +239,8 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
             "ai": ai, "ai_lines": ai_lines, "claude": claude, "claude_on": llm.enabled(), "chart": chart,
             "why": why_lines(parts, score, verdict, ai, claude) + ([gate] if gate else []),
             "results_in": ex.get("results_in"), "gate": gate, "setup": ex.get("setup"),
-            "market": ex.get("market"), "sector": ex.get("sector"), "delivery": ex.get("delivery"),
+            "market": ex.get("market"), "sector": ex.get("sector"), "strength": ex.get("strength"),
+            "fear": ex.get("fear"), "delivery": ex.get("delivery"),
             "quality": ex.get("quality"),
             "headlines": sorted(scored, key=lambda s: -abs(s["tone"]))[:4], "rsi": rsi}
 
@@ -250,16 +251,16 @@ WEIGHTS: dict = {}          # learned from the scorecard: {part: 0.5..1.5}, set 
 async def _extras(source, sym: str, fund: dict, holding: dict | None) -> dict:
     """Market/sector mood, delivery %, company numbers, results date and the tree model. Each one
     is optional: if a source fails, that signal simply doesn't count."""
-    from . import events, pool, signals, trees
+    from . import backtest, events, pool, signals, trees
 
     async def safe(coro, t=25):
         try:
             return await asyncio.wait_for(coro, t)
         except Exception:  # noqa: BLE001
             return None
-    mk, sec, ev = await asyncio.gather(safe(signals.market_mood(source)), safe(signals.sector_mood(source, sym)),
-                                       safe(events.get(source, sym)))
-    parts, reasons, out = {}, [], {"market": mk, "sector": sec}
+    mk, sec, ev, fr = await asyncio.gather(safe(signals.market_mood(source)), safe(signals.sector_mood(source, sym)),
+                                           safe(events.get(source, sym)), safe(signals.fear(source)))
+    parts, reasons, out = {}, [], {"market": mk, "sector": sec, "fear": fr}
     if mk or sec:
         m = (mk or {}).get("score", 0) * 0.5 + (sec or {}).get("score", 0) * (0.5 if mk else 1.0)
         parts["market"] = max(-1.5, min(1.5, m))
@@ -267,6 +268,18 @@ async def _extras(source, sym: str, fund: dict, holding: dict | None) -> dict:
             reasons.append(f"Market (Nifty 50) mood: {mk['word']} ({mk['r20']:+.1f}% in a month)")
         if sec:
             reasons.append(f"{sec['sector']} sector mood: {sec['word']} ({sec['r20']:+.1f}% in a month)")
+    if fr:
+        reasons.append(f"Market fear (India VIX {fr['vix']:.1f}): {fr['word']}")
+    try:
+        sd, nd = await asyncio.gather(pool.daily(source, sym), pool.daily(source, "^NSEI"))
+        rs = backtest.strength(sd, nd)
+    except Exception:  # noqa: BLE001
+        rs = None
+    out["strength"] = rs
+    if rs:
+        parts["strength"] = 1.0 if rs["rank"] >= 0.8 else -1.0 if rs["rank"] <= 0.2 else 0.0
+        reasons.append(f"Strength vs other stocks: {rs['word']} (stronger than {rs['rank'] * 100:.0f}% of ~90 big stocks; "
+                       f"{rs['vs_nifty_3m']:+.1f}% vs the Nifty in 3 months)")
     q = signals.quality(fund)
     out["quality"] = q
     if q:
@@ -368,7 +381,7 @@ def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: 
     ai_name = ("AI team (RNN+LSTM+GRU)" if ai and ai.get("team") else
                f"AI model ({ai['best']})" if ai and ai.get("ok") and ai.get("trusted") else "AI models")
     names = [("analysts", "Analysts"), ("trend", "Price trend"), ("news", "News mood"),
-             ("market", "Market & sector"), ("quality", "Company numbers"), ("delivery", "Delivery %"),
+             ("market", "Market & sector"), ("strength", "Strength vs others"), ("quality", "Company numbers"), ("delivery", "Delivery %"),
              ("setup", "Trade-setup model"), ("ai", ai_name)]
     if llm.enabled() or (claude and not claude.get("error")):
         names.append(("claude", "Claude"))
@@ -388,7 +401,7 @@ def why_lines(parts: dict, score: float, verdict: str, ai: dict | None, claude: 
                 note = f" ({claude['error']})"
             else:
                 note = " (off)" if not llm.enabled() else " (not asked yet)"
-        if key in ("market", "quality", "delivery", "setup") and not v:
+        if key in ("market", "strength", "quality", "delivery", "setup") and not v:
             continue
         if WEIGHTS.get(key, 1.0) != 1.0 and v:
             note += f" (×{WEIGHTS[key]:.2f} from its track record)"

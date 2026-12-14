@@ -97,6 +97,8 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /scorecard — was the advice right? Each piece of advice is checked a week later (also sent every Sunday at 10 AM)
 /practice — try the morning picks with pretend money first (₹1,00,000, nothing real is traded)
 /buynow — "Buy now?": a trade only when the signals agree, with entry, stop loss and target (reward at least 2× the risk), or "no trade today"
+/backtest — how the "Buy now?" rules did on the last 2 years of real prices
+/capital 200000 — your trading money, so "Buy now?" says how many shares to buy (about 1% risk per trade)
 /picks — today's buy ideas (strong for the last 5 days, checked by the AI team) and your weak stocks. Sent every trading day at 8:45 AM; <code>/picks off</code> to stop
 You also get a morning brief at 8:50 AM on trading days (yesterday's result, today's events, stop losses that are close, SIPs, news), and a message if the view on a stock you hold changes.
 
@@ -380,7 +382,7 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/buynow": self.c_buynow,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/buynow": self.c_buynow, "/backtest": self.c_backtest, "/capital": self.c_capital,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -1747,6 +1749,13 @@ class Bot:
                            if tr["trusted"] else
                            "  Not clearly better than chance yet, so it doesn't count. Retested every day."),
                           "  Looks most at: " + ", ".join(tr.get("top_features", [])[:4])]
+            from . import backtest
+            bt = backtest.report()
+            if bt:
+                ch = bt["variants"][bt["chosen"]]
+                lines += ["", "<b>🧪 \"Buy now?\" rules on the last 2 years</b>",
+                          f"  {ch['trades']} trades, {ch['win'] * 100:.0f}% made money, {ch['avg'] * 100:+.2f}% per trade "
+                          "after charges. Details: /backtest"]
             rows = []
             for s in syms[:20]:
                 v = await pool.view_for(self.engine.source, s)
@@ -1846,6 +1855,11 @@ class Bot:
                 await trees.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
             except Exception:  # noqa: BLE001
                 log.exception("tree model training")
+            from . import backtest
+            try:
+                await backtest.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
+            except Exception:  # noqa: BLE001
+                log.exception("backtest")
             try:
                 await asyncio.wait_for(signals.delivery_history(), 300)
             except Exception:  # noqa: BLE001
@@ -1917,7 +1931,7 @@ class Bot:
         if hits:
             from . import analysis
             names = {"analysts": "Analysts", "trend": "Price trend", "news": "News", "market": "Market & sector",
-                     "quality": "Company numbers", "delivery": "Delivery %", "setup": "Trade-setup model",
+                     "strength": "Strength vs others", "quality": "Company numbers", "delivery": "Delivery %", "setup": "Trade-setup model",
                      "ai": "AI team", "claude": "Claude"}
             rows = [f"{names.get(k, k)} {r}/{n}" + (f" (now ×{analysis.WEIGHTS[k]:.2f})" if k in analysis.WEIGHTS else "")
                     for k, (r, n) in sorted(hits.items(), key=lambda x: -x[1][1])]
@@ -2233,9 +2247,15 @@ class Bot:
 
     def trade_lines(self, tf: dict, full: bool = True) -> tuple[list[str], list]:
         lines, btns = [], []
-        mk = tf.get("market")
+        from . import tradefinder
+        mk, fr = tf.get("market"), tf.get("fear")
         if mk and full:
             lines.append(f"Market (Nifty 50): {mk['word']}, {mk['r20']:+.1f}% in a month")
+        if fr and full:
+            lines.append(f"Market fear (India VIX {fr['vix']:.1f}): {fr['word']}"
+                         + (" → at most 1 trade, half size" if fr["high"] else ""))
+        cap = float(self.store.settings.get("capital") or 100000)
+        nervous = bool(fr and fr.get("high"))
         if not tf["ideas"]:
             lines.append(f"\n⏸ <b>No trade today.</b> {tf.get('why_none') or ''}")
             if full and tf.get("rejected"):
@@ -2249,6 +2269,7 @@ class Bot:
                          + f"\n   🛒 Buy near {rupees(p['entry'])}"
                          + f"\n   🛑 Stop loss {rupees(p['stop'])} (−{p['risk_pct']:.1f}%)"
                          + f"\n   🎯 Target {rupees(p['target'])} (+{p['reward_pct']:.1f}%) · reward {p['rr']:.1f}× the risk"
+                         + self._size_line(tradefinder.size(p["entry"], p["stop"], cap, nervous))
                          + ("\n   ⏱ Usually within 2 weeks; if neither is hit by then, review it" if full else ""))
             if full:
                 lines.append(f"   ✅ Agree: {', '.join(idea['pro'])}"
@@ -2259,6 +2280,88 @@ class Bot:
                          (f"🎯 Target {rupees(p['target'])}"[:24], f"/target {sym} {p['target']:.2f}"),
                          ("💡 Why", f"why:{sym}")])
         return lines, btns
+
+    def _size_line(self, sz) -> str:
+        if not sz:
+            return ""
+        if not sz["qty"]:
+            return "\n   💼 Too costly for a 1% risk with your trading money"
+        own = "" if self.store.settings.get("capital") else " (for ₹1 lakh; set yours with /capital)"
+        return (f"\n   💼 Buy <b>{sz['qty']} shares</b> ({rupees(sz['cost'])}){own}: if the stop loss hits you lose about "
+                f"{rupees(sz['loss_at_stop'])}" + (" (half size: nervous market)" if sz.get("nervous") else ""))
+
+    async def c_capital(self, chat_id, args):
+        st = self.store.settings
+        if args:
+            try:
+                amt = float(args[0].replace(",", "").replace("₹", "").lower().replace("k", "e3").replace("l", "e5"))
+            except ValueError:
+                amt = 0
+            if amt < 1000:
+                return await self.send(chat_id, "Send an amount, like <code>/capital 200000</code> or <code>/capital 2l</code>.")
+            st["capital"] = round(amt)
+            self.store.save()
+            return await self.send(chat_id, f"💼 Trading money set to {rupees(amt)}. \"Buy now?\" will size each trade so that "
+                                            f"a stop loss costs about {rupees(amt * 0.01)} (1%), and never puts more than "
+                                            f"{rupees(amt * 0.2)} (20%) in one stock.",
+                                   buttons=[[("🎯 Buy now?", "/buynow")]])
+        cur = st.get("capital")
+        await self.send(chat_id, "<b>💼 Your trading money</b>\n"
+                                 + (f"Now: {rupees(cur)}\n" if cur else "Not set yet (sizes are shown for ₹1 lakh).\n")
+                                 + "\nThe money you're happy to use for short trades. Each trade is sized so that hitting "
+                                   "the stop loss costs about 1% of it, so a few losses in a row never hurt much.\n\n"
+                                   "Send like this: <code>/capital 200000</code> (or <code>/capital 2l</code>)")
+
+    async def c_backtest(self, chat_id, args):
+        from . import backtest, picks
+        if not backtest.report():
+            await self.send(chat_id, "🧪 Replaying the last 2 years… about a minute.")
+        rep = await backtest.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
+        if not rep:
+            return await self.send(chat_id, "Not enough price history to run the backtest right now. Try again later.")
+        await self.send(chat_id, self.backtest_text(rep), buttons=[[("🎯 Buy now?", "/buynow"), ("🤖 AI models", "/aimodels")]])
+
+    @staticmethod
+    def backtest_text(rep: dict) -> str:
+        v = rep["variants"]
+        names = {"basic": "Basic rules only", "market": "+ skip falling markets", "market+strength": "+ only strong stocks",
+                 "market+fear": "+ skip nervous days", "market+strength+fear": "+ strong stocks + skip nervous days",
+                 "any stock, any day": "Buying any stock on any day (for comparison)"}
+
+        def row(k):
+            x = v[k]
+            if not x["trades"]:
+                return f"{names[k]}: no trades"
+            return (f"{names[k]}: {x['trades']} trades · {x['win'] * 100:.0f}% made money · "
+                    f"{x['avg'] * 100:+.2f}% per trade after charges · worst run {x['worst_streak']} losses")
+        ch = v[rep["chosen"]]
+        lines = ["<b>🧪 Backtest: \"Buy now?\" on the last 2 years</b>",
+                 f"<i>Replayed day by day on {rep['stocks']} stocks, {datetime.strptime(rep['from'], '%Y-%m-%d').strftime('%b %Y')} "
+                 f"to {datetime.strptime(rep['to'], '%Y-%m-%d').strftime('%b %Y')}, as if the bot was running then. Each trade: "
+                 "stop loss about 2 normal days' moves below, target 2× as far above, closed after 10 trading days.</i>",
+                 "", f"<b>Rules in use now: {names[rep['chosen']].lstrip('+ ')}</b>"]
+        if ch["trades"]:
+            lines += [f"• {ch['trades']} trades, <b>{ch['win'] * 100:.0f}% made money</b>",
+                      f"• Hit the target {ch['target'] * 100:.0f}% · hit the stop {ch['stop'] * 100:.0f}% · rest closed after 10 days",
+                      f"• <b>{ch['avg'] * 100:+.2f}% per trade</b> on average after charges "
+                      f"(money made ÷ money lost: {ch['pf']:.2f})",
+                      f"• Worst losing run: {ch['worst_streak']} trades in a row"]
+        lines += ["", "<b>Each rule tested</b>"] + [row(k) for k in v]
+        r = rep["rules"]
+        on = [n for n, k in (("skip falling markets", "market"), ("only strong stocks", "strength"),
+                             ("skip nervous days", "fear")) if r.get(k)]
+        off = [n for n, k in (("only strong stocks", "strength"), ("skip nervous days", "fear")) if not r.get(k)]
+        lines.append("\n✅ Switched on because they helped: " + (", ".join(on) or "none"))
+        if off:
+            lines.append("⏸ Left off because they didn't help: " + ", ".join(off) + (
+                "" if rep.get("have_fear") or "skip nervous days" not in off else " (no India VIX data)"))
+        good = ch["trades"] >= 30 and ch["avg"] > 0 and ch["pf"] > 1.1
+        lines.append("\n" + ("👍 The rules made money in the replay. Past results don't promise future ones."
+                              if good else
+                              "⚠️ The rules did not clearly make money in the replay, so treat ideas with extra care. "
+                              "The live version also checks news, analysts and company numbers, which can't be replayed."))
+        lines.append("<i>Re-run every morning with the newest prices.</i>")
+        return "\n".join(lines)
 
     async def c_buynow(self, chat_id, args):
         from . import tradefinder
@@ -2278,7 +2381,10 @@ class Bot:
             elif ok:
                 lines.append(f"✅ <b>Yes, signals agree.</b>\n🛒 Buy near {rupees(pl['entry'])}\n"
                              f"🛑 Stop loss {rupees(pl['stop'])} (−{pl['risk_pct']:.1f}%)\n"
-                             f"🎯 Target {rupees(pl['target'])} (+{pl['reward_pct']:.1f}%), reward {pl['rr']:.1f}× the risk")
+                             f"🎯 Target {rupees(pl['target'])} (+{pl['reward_pct']:.1f}%), reward {pl['rr']:.1f}× the risk"
+                             + self._size_line(tradefinder.size(pl["entry"], pl["stop"],
+                                                                float(self.store.settings.get("capital") or 100000),
+                                                                bool((a.get("fear") or {}).get("high")))).replace("\n   ", "\n"))
             else:
                 why = (pl or {}).get("rejected") or (f"only {len(pro)} signals for it and {len(con)} against"
                                                      if len(pro) < 3 or len(con) > 1 else f"advice is {a['verdict']}")
@@ -2525,9 +2631,17 @@ class Bot:
 
     async def morning_extras(self) -> list[str]:
         """Yesterday's result, today's events, levels close by, SIPs due, tax and spread tips."""
-        from . import events, sectors
+        from . import events, sectors, signals
         now = datetime.now(IST)
         parts = []
+        try:
+            cl = signals.cues_line(await signals.global_cues(self.engine.source))
+            fr = await signals.fear(self.engine.source)
+            g = [x for x in (cl, f"😨 Market fear (India VIX {fr['vix']:.1f}): {fr['word']}" if fr else None) if x]
+            if g:
+                parts.append("<b>🌍 Before the market opens</b>\n" + "\n".join(g))
+        except Exception:  # noqa: BLE001
+            log.exception("brief global cues")
         try:
             for sym in self.store.holdings:
                 await self.engine.get(sym)
@@ -2803,6 +2917,7 @@ class Bot:
     async def c_more(self, chat_id, args):
         rows = [[("📊 Scorecard", "/scorecard"), ("🎮 Practice mode", "/practice")],
                 [("📈 Market", "/market"), ("📈 My journey", "/journey")],
+                [("🧪 Backtest (2 years)", "/backtest"), ("💼 My trading money", "/capital")],
                 [("👁 Watchlist", "/watchlist"), ("📰 News", "/news")],
                 [("📅 Events", "/events"), ("📉 Growth chart", "/growth")],
                 [("🔔 Price alerts", "/alerts"), ("💰 Profit & tax", "/pnl")],

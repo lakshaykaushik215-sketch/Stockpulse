@@ -589,10 +589,15 @@ async function loadBuyNow(run) {
   const ideas = b.ideas.map((i) => `<div class="pick" data-sym="${esc(i.symbol)}">
       <div><b>${esc(i.label)}</b>${i.held ? " <small>(you own it)</small>" : ""} <span class="pill up">reward ${i.plan.rr}× risk</span></div>
       <div style="font-size:13px">🛒 Buy near ${r(i.plan.entry)} · 🛑 Stop ${r(i.plan.stop)} (−${i.plan.risk_pct}%) · 🎯 Target ${r(i.plan.target)} (+${i.plan.reward_pct}%)</div>
+      ${i.size && i.size.qty ? `<div style="font-size:13px">💼 Buy <b>${i.size.qty} shares</b> (${r(i.size.cost)})${b.capital_set ? "" : " for ₹1 lakh"}: if the stop hits you lose about ${r(i.size.loss_at_stop)}${i.size.nervous ? " (half size: nervous market)" : ""}</div>` : ""}
       <div class="muted" style="font-size:12.5px">✅ ${i.pro.map(esc).join(", ")}${i.con.length ? ` · ⚠️ ${i.con.map(esc).join(", ")}` : ""}${i.hit != null ? ` · past setups hit target ${Math.round(i.hit * 100)}%` : ""}</div></div>`).join("");
   const none = b.ideas.length ? "" : `<div class="todo">⏸ No trade today</div><div class="muted">${esc(b.why_none || "")}</div>`
     + (b.rejected.length ? `<ul class="facts">${b.rejected.map((x) => `<li>${esc(x.symbol.replace(/\.(NS|BO)$/, ""))}: ${esc(x.why)}</li>`).join("")}</ul>` : "");
-  $("buynow").innerHTML = mk + ideas + none + btn + `<div class="fine">Ideas, not guarantees. Always place the stop loss.</div>`;
+  const fr = b.fear ? `<div class="muted">Market fear (India VIX ${b.fear.vix}): ${esc(b.fear.word)}</div>` : "";
+  let bt = "";
+  try { const t = (await api("/api/backtest")).report; if (t) { const c = t.variants[t.chosen];
+    bt = `<div class="fine">🧪 Same rules on the last 2 years: ${c.trades} trades, ${Math.round(c.win * 100)}% made money, ${(c.avg * 100).toFixed(2)}% per trade after charges.</div>`; } } catch {}
+  $("buynow").innerHTML = mk + fr + ideas + none + btn + bt + `<div class="fine">Ideas, not guarantees. Always place the stop loss.</div>`;
 }
 document.addEventListener("click", (e) => { if (e.target && e.target.id === "buynow-run") loadBuyNow(1); });
 async function loadScore() {
@@ -783,7 +788,9 @@ function startDemo() {
       return { qty: h.qty, value, gross, charges: ch, tax, net: gross - ch.total - tax, cash: value - ch.total, broker_name: "Zerodha" }; }
     if (u.pathname === "/api/buynow") { const p = Q["ICICIBANK.NS"].price; return { ready: true, checked: 88, market: { word: "positive", r20: 2.1 }, rejected: [],
         ideas: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", held: false, hit: 0.41, pro: ["price trend", "market & sector", "news", "trade-setup model"], con: [],
-          plan: { entry: p, stop: +(p * 0.97).toFixed(2), target: +(p * 1.065).toFixed(2), risk_pct: 3.0, reward_pct: 6.5, rr: 2.2 } }] }; }
+          plan: { entry: p, stop: +(p * 0.97).toFixed(2), target: +(p * 1.065).toFixed(2), risk_pct: 3.0, reward_pct: 6.5, rr: 2.2 },
+          size: { qty: Math.floor(1000 / (p * 0.03)), cost: Math.floor(1000 / (p * 0.03)) * p, loss_at_stop: 1000 } }], fear: { vix: 13.2, word: "normal" } }; }
+    if (u.pathname === "/api/backtest") return { report: { chosen: "market", variants: { market: { trades: 640, win: 0.52, avg: 0.0041 } } } };
     if (u.pathname === "/api/picks") return { ready: true, day: "demo", checked: 62, buys: [
         { symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, r5: 0.037, up_days: 4, stop: Q["ICICIBANK.NS"].price * 0.965, lo: Q["ICICIBANK.NS"].price * 0.97, hi: Q["ICICIBANK.NS"].price * 1.035, ai: 0.56, trend: "up", support: Q["ICICIBANK.NS"].price * 0.95 },
         { symbol: "BHARTIARTL.NS", label: "BHARTIARTL", price: Q["BHARTIARTL.NS"].price, r5: 0.021, up_days: 3, stop: Q["BHARTIARTL.NS"].price * 0.96, lo: Q["BHARTIARTL.NS"].price * 0.975, hi: Q["BHARTIARTL.NS"].price * 1.03, ai: 0.53, trend: "up", resistance: Q["BHARTIARTL.NS"].price * 1.02 }] };

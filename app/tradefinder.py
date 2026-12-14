@@ -78,7 +78,7 @@ def _quick(days, nifty, sym) -> dict | None:
 
 def agreement(a: dict) -> tuple[list[str], list[str]]:
     """Which signals back a buy and which are against it."""
-    names = {"analysts": "analysts", "trend": "price trend", "news": "news", "market": "market & sector",
+    names = {"analysts": "analysts", "trend": "price trend", "news": "news", "market": "market & sector", "strength": "strength vs others",
              "quality": "company numbers", "delivery": "delivery %", "setup": "trade-setup model",
              "ai": "AI team", "claude": "Claude"}
     pro = [names.get(k, k) for k, v in (a.get("parts") or {}).items() if v > 0]
@@ -93,9 +93,17 @@ async def find(source, get_quote, symbols: list[str], held: set = frozenset()) -
     if hit and hit[1] == key and time.time() - hit[0] < 1200:
         return hit[2]
     from . import analysis, pool, signals
+    from . import backtest
+    rules = backtest.rules()
     mk = await signals.market_mood(source)
-    out = {"ideas": [], "checked": 0, "why_none": None, "market": mk, "rejected": []}
-    if mk and mk["score"] <= -2:
+    fr = await signals.fear(source)
+    out = {"ideas": [], "checked": 0, "why_none": None, "market": mk, "fear": fr, "rejected": [], "rules": rules}
+    if fr and fr["high"] and rules.get("fear"):
+        out["why_none"] = (f"Market fear is high (India VIX {fr['vix']:.1f}). On the 2-year replay, skipping such "
+                           "days gave better results, so no new trades today.")
+        _cache["last"] = (time.time(), key, out)
+        return out
+    if mk and mk["score"] <= -2 and rules.get("market", True):
         out["why_none"] = (f"The whole market is falling (Nifty {mk['r20']:+.1f}% in a month). "
                            "Most stocks fall with it, so no new trades until it steadies.")
         _cache["last"] = (time.time(), key, out)
@@ -113,12 +121,17 @@ async def find(source, get_quote, symbols: list[str], held: set = frozenset()) -
             continue
         out["checked"] += 1
         q = await asyncio.to_thread(_quick, days, nifty, s)
+        if q and rules.get("strength"):
+            rs = backtest.strength(days, nifty)
+            if not rs or rs["rank"] < backtest.RS_CUT:
+                q = None
         if q:
             cands.append(q)
         await asyncio.sleep(0)
     cands.sort(key=lambda c: -c["pre"])
+    limit = 1 if fr and fr["high"] else MAX_IDEAS     # nervous market: at most one trade, half size
     for c in cands[:8]:
-        if len(out["ideas"]) >= MAX_IDEAS:
+        if len(out["ideas"]) >= limit:
             break
         quote = await get_quote(c["symbol"])
         if not quote or not quote.price:
@@ -137,6 +150,8 @@ async def find(source, get_quote, symbols: list[str], held: set = frozenset()) -
             why_not = f"signals not strong enough together (score {a['score']:+.1f})"
         elif len(pro) < 3 or len(con) > 1:
             why_not = f"signals don't agree ({len(pro)} for, {len(con)} against)"
+        elif p.get("strength", 0) < 0:
+            why_not = "weaker than most other stocks lately"
         elif p.get("trend", 0) < 0:
             why_not = "its price trend is down"
         elif p.get("news", 0) < 0 or p.get("market", 0) < 0:
@@ -159,3 +174,21 @@ async def find(source, get_quote, symbols: list[str], held: set = frozenset()) -
                            "the best trades are the ones where everything lines up.")
     _cache["last"] = (time.time(), key, out)
     return out
+
+
+RISK_PER_TRADE = 0.01          # one stop loss should cost about 1% of your money
+MAX_IN_ONE = 0.2               # and no more than 20% of your money in one trade
+
+
+def size(entry: float, stop: float, capital: float, nervous: bool = False) -> dict | None:
+    """How many shares, so that hitting the stop loss loses about 1% of your money (half that when the
+    market is nervous), never putting more than 20% of the money into one stock."""
+    if not entry or not stop or stop >= entry or not capital:
+        return None
+    risk_amt = capital * RISK_PER_TRADE * (0.5 if nervous else 1.0)
+    qty = int(risk_amt // (entry - stop))
+    qty = min(qty, int(capital * MAX_IN_ONE // entry))
+    if qty < 1:
+        return {"qty": 0, "cost": 0, "loss_at_stop": 0, "note": "price too high for 1% risk"}
+    return {"qty": qty, "cost": round(qty * entry, 2), "loss_at_stop": round(qty * (entry - stop), 2),
+            "nervous": nervous}

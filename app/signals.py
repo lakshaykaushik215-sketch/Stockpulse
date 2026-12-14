@@ -305,3 +305,59 @@ def quality(fund: dict) -> dict | None:
     if not why:
         return None
     return {"score": max(-2, min(2, score)), "why": why}
+
+
+# ---------------------------------------------------------------- market fear and global cues (Yahoo, every day)
+GLOBAL = [("^GSPC", "US S&P 500"), ("^IXIC", "US Nasdaq"), ("^N225", "Japan"), ("CL=F", "Crude oil"),
+          ("INR=X", "Dollar in ₹")]
+
+
+async def fear(source) -> dict | None:
+    """India VIX: the market's fear gauge. High = big swings expected, so fewer and smaller trades."""
+    hit = _get("fear", 3600)
+    if hit is not None:
+        return hit or None
+    from . import pool
+    try:
+        days = await pool.daily(source, "^INDIAVIX")
+    except Exception:  # noqa: BLE001
+        days = []
+    v = [d[1] for d in days if d[1]]
+    if len(v) < 120:
+        return _put("fear", {}) or None
+    now, yr = v[-1], sorted(v[-250:])
+    rank = sum(1 for x in yr if x <= now) / len(yr)
+    jump = now / v[-6] - 1 if len(v) > 6 else 0
+    high = rank >= 0.8 or jump > 0.2
+    word = "high (nervous market)" if high else "low (calm market)" if rank <= 0.3 else "normal"
+    return _put("fear", {"vix": round(now, 1), "rank": round(rank, 2), "jump": round(jump * 100, 1),
+                         "high": high, "word": word})
+
+
+async def global_cues(source) -> list[dict]:
+    """Last day's move of world markets, crude oil and the dollar (before India opens)."""
+    hit = _get("global", 1800)
+    if hit is not None:
+        return hit
+    from . import pool
+    out = []
+    for sym, name in GLOBAL:
+        try:
+            days = [d for d in await pool.daily(source, sym) if d[1]]
+        except Exception:  # noqa: BLE001
+            continue
+        if len(days) >= 2:
+            out.append({"symbol": sym, "name": name, "price": days[-1][1],
+                        "pct": round((days[-1][1] / days[-2][1] - 1) * 100, 2)})
+    return _put("global", out)
+
+
+def cues_line(cues: list[dict]) -> str | None:
+    if not cues:
+        return None
+    us = [c["pct"] for c in cues if c["symbol"] in ("^GSPC", "^IXIC")]
+    mood = ""
+    if us:
+        m = sum(us) / len(us)
+        mood = " → likely a positive start" if m > 0.7 else " → likely a weak start" if m < -0.7 else ""
+    return "🌍 " + " · ".join(f"{c['name']} {c['pct']:+.1f}%" for c in cues) + mood
