@@ -1989,7 +1989,7 @@ class Bot:
             return ("<b>🎮 Practice mode</b>\nTry the \"Buy now?\" trade ideas with pretend money before using real money.\n\n"
                     f"• You start with {rupees(tracker.START_CASH)} of pretend money.\n"
                     f"• Each morning at about 9:20 AM it buys each trade idea for up to {rupees(tracker.PER_PICK)}.\n"
-                    "• It sells at the idea's stop loss, at its target, or after 5 trading days.\n"
+                    "• It sells at the idea's stop loss, at its target, or after 10 trading days (about 2 weeks).\n"
                     "• Broker charges are taken off, like a real trade. Nothing real is bought or sold.",
                     [[("▶️ Start practice", "/practice on")]])
         dsyms = [d["sym"] for d in pr.get("decisions", []) if "move" not in d]
@@ -2136,7 +2136,7 @@ class Bot:
         await self.send(chat_id, f"🎮 <b>Practice buy:</b> {t['qty']} {display_symbol(sym)} at {rupees(t['price'])} "
                                  f"({rupees(t['qty'] * t['price'])}, charges {rupees(t['fees'])})\n"
                                  f"🛑 Stop loss {rupees(t['stop'])} · 🎯 Target {rupees(t['target'])}\n"
-                                 "It sells by itself at the stop loss, the target, or after 5 trading days. "
+                                 "It sells by itself at the stop loss, the target, or after 10 trading days (about 2 weeks). "
                                  f"Sell earlier: <code>/practice sell {display_symbol(sym)}</code>"
                                  + (f"\n💡 The bot's advice on it right now: {verdict}" if verdict else "")
                                  + "\n<i>Pretend money only: nothing real is bought.</i>",

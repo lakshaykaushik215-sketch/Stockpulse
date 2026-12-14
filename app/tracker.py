@@ -15,7 +15,7 @@ JUDGE_AFTER_DAYS = 7          # about 5 trading days
 HOLD_BAND = 0.03
 START_CASH = 100000.0
 PER_PICK = 10000.0
-MAX_DAYS = 7                  # practice trades close after about 5 trading days
+MAX_DAYS = 14                 # practice trades close after about 10 trading days (same as the trade plan)
 
 
 def _today() -> str:
@@ -165,7 +165,7 @@ def exits(pr: dict, prices: dict[str, float], today: str | None = None) -> list[
         elif p >= t["target"]:
             out.append((sym, "target reached"))
         elif age >= MAX_DAYS and not t.get("hold"):
-            out.append((sym, "5 trading days up"))
+            out.append((sym, "10 trading days up"))
     return out
 
 
