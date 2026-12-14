@@ -164,7 +164,7 @@ def exits(pr: dict, prices: dict[str, float], today: str | None = None) -> list[
             out.append((sym, "stop loss"))
         elif p >= t["target"]:
             out.append((sym, "target reached"))
-        elif age >= MAX_DAYS:
+        elif age >= MAX_DAYS and not t.get("hold"):
             out.append((sym, "5 trading days up"))
     return out
 
@@ -215,3 +215,40 @@ def signal_weights(entries: list[dict]) -> dict:
     """weight = 1 + (accuracy − 50%) × 4, kept between 0.5 and 1.5, once a signal has 20+ judged calls."""
     return {k: round(min(1.5, max(0.5, 1 + (r / n - 0.5) * 4)), 2)
             for k, (r, n) in signal_hits(entries).items() if n >= MIN_JUDGED}
+
+
+# ---------------------------------------------------------------- your calls vs the bot's (practice)
+def record_decision(pr: dict, sym: str, act: str, price: float, bot_label: str | None, day: str | None = None):
+    """You chose BUY / SELL / HOLD in practice; keep it with the bot's advice at that moment."""
+    pr.setdefault("decisions", []).append({"day": day or _today(), "sym": sym, "act": act, "price": round(price, 2),
+                                           "bot": kind_of(bot_label) if bot_label else None})
+    if len(pr["decisions"]) > 300:
+        del pr["decisions"][:len(pr["decisions"]) - 300]
+
+
+def judge_decisions(pr: dict, prices: dict[str, float], today: str | None = None) -> list[dict]:
+    """A week later: was your call right, and was the bot's? (BUY right if it rose, SELL right if it
+    fell, HOLD right if it didn't fall more than 3%.)"""
+    today = today or _today()
+    cut = (datetime.strptime(today, "%Y-%m-%d") - timedelta(days=JUDGE_AFTER_DAYS)).strftime("%Y-%m-%d")
+    done = []
+    for d in pr.get("decisions", []):
+        if "move" in d or d["day"] > cut:
+            continue
+        p = prices.get(d["sym"])
+        if not p:
+            continue
+        mv = p / d["price"] - 1
+        d.update(move=round(mv, 4), now=round(p, 2), you_ok=right(d["act"], mv))
+        if d.get("bot"):
+            d["bot_ok"] = right(d["bot"], mv)
+        done.append(d)
+    return done
+
+
+def decision_totals(pr: dict) -> dict:
+    j = [d for d in pr.get("decisions", []) if "move" in d]
+    b = [d for d in j if "bot_ok" in d]
+    return {"you": (sum(d["you_ok"] for d in j), len(j)), "bot": (sum(d["bot_ok"] for d in b), len(b)),
+            "differ": sum(1 for d in b if d["bot"] != d["act"] and not (d["bot"] == "KEEP" and d["act"] == "HOLD")),
+            "pending": sum(1 for d in pr.get("decisions", []) if "move" not in d)}

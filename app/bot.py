@@ -99,7 +99,7 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /buynow — "Buy now?": a trade only when the signals agree, with entry, stop loss and target (reward at least 2× the risk), or "no trade today"
 /backtest — how the "Buy now?" rules did on the last 2 years of real prices
 /capital 200000 — your trading money, so "Buy now?" says how many shares to buy (about 1% risk per trade)
-/practice buy ICICIBANK — buy a stock with pretend money (add a number for shares); /practice sell ICICIBANK to sell
+/practice buy ICICIBANK — buy a stock with pretend money (add a number for shares); /practice sell ICICIBANK or /practice hold ICICIBANK. Your calls are checked against the bot's a week later
 /picks — today's buy ideas (strong for the last 5 days, checked by the AI team) and your weak stocks. Sent every trading day at 8:45 AM; <code>/picks off</code> to stop
 You also get a morning brief at 8:50 AM on trading days (yesterday's result, today's events, stop losses that are close, SIPs, news), and a message if the view on a stock you hold changes.
 
@@ -877,6 +877,11 @@ class Bot:
                 r.append((f"🛒 Alert me at {rupees(o['week'][0])}", f"/buyat {sym} {o['week'][0]:.2f}"))
             r.append(("👁 Watch", f"/watch {sym}"))
             rows.append(r)
+        pr = self.store.data.get("practice") or {}
+        if sym in pr.get("open", {}):
+            rows.append([("🎮 Practice: sell", f"/practice sell {sym}"), ("🎮 Practice: hold", f"/practice hold {sym}")])
+        else:
+            rows.append([("🎮 Practice buy (pretend money)", f"/practice buy {sym}")])
         rows.append([("🔍 Why?", f"why:{sym}"[:64]), ("🔄 Refresh", f"/advice {sym}")])
         return rows
 
@@ -1987,29 +1992,60 @@ class Bot:
                     "• It sells at the idea's stop loss, at its target, or after 5 trading days.\n"
                     "• Broker charges are taken off, like a real trade. Nothing real is bought or sold.",
                     [[("▶️ Start practice", "/practice on")]])
-        prices = await self._prices(list(pr["open"]))
+        dsyms = [d["sym"] for d in pr.get("decisions", []) if "move" not in d]
+        prices = await self._prices(list(dict.fromkeys(list(pr["open"]) + dsyms)))
+        tracker.judge_decisions(pr, prices)
+        self.store.save()
         sm = tracker.summary(pr, prices)
         lines = [f"<b>🎮 Practice account</b> (since {datetime.strptime(pr['start'], '%Y-%m-%d').strftime('%d %b')})",
                  f"Worth <b>{rupees(sm['value'])}</b>: {'+' if sm['pnl'] >= 0 else '−'}{rupees(abs(sm['pnl']))} "
                  f"({sm['pct']:+.1f}%) · cash {rupees(sm['cash'])}"]
         if sm["closed"]:
             lines.append(f"Closed trades: {sm['wins']} of {sm['closed']} made money")
+        btns = []
         if pr["open"]:
-            lines.append("\n<b>Open now</b>")
+            from . import analysis
+            lines.append("\n<b>Open now</b> (tap Sell or Hold to test your call against the bot's)")
             for s, t in pr["open"].items():
                 p = prices.get(s) or t["price"]
+                bot = ""
+                q = self.engine.quotes.get(s)
+                if q:
+                    try:
+                        a = await analysis.analyse(self.engine.source, q, {"qty": t["qty"], "avg": t["price"]})
+                        bot = f" · 🤖 bot says {a['verdict']}"
+                    except Exception:  # noqa: BLE001
+                        bot = ""
                 lines.append(f"• {display_symbol(s)} {t['qty']} at {rupees(t['price'])} → {rupees(p)} "
-                             f"({(p / t['price'] - 1) * 100:+.1f}%) · stop {rupees(t['stop'])} · sell at {rupees(t['target'])}")
+                             f"({(p / t['price'] - 1) * 100:+.1f}%) · stop {rupees(t['stop'])} · sell at {rupees(t['target'])}"
+                             + (" · holding" if t.get("hold") else "") + bot)
+                btns.append([(f"💰 Sell {display_symbol(s)}"[:24], f"/practice sell {s}"),
+                             (f"✋ Hold {display_symbol(s)}"[:24], f"/practice hold {s}")])
+        dt = tracker.decision_totals(pr)
+        if dt["you"][1]:
+            yr, yn = dt["you"]
+            br, bn = dt["bot"]
+            lines.append(f"\n<b>🧠 Your calls vs the bot's</b> (checked a week later)\n"
+                         f"You: {yr} of {yn} right ({round(yr / yn * 100)}%)"
+                         + (f" · Bot: {br} of {bn} right ({round(br / bn * 100)}%)" if bn else "")
+                         + (f" · you disagreed {dt['differ']} times" if dt["differ"] else ""))
+            for d in [d for d in pr["decisions"] if "move" in d][-4:][::-1]:
+                lines.append(f"{'✅' if d['you_ok'] else '❌'} You {d['act']} {display_symbol(d['sym'])} at {rupees(d['price'])}"
+                             + (f" (bot {d['bot']} {'✅' if d.get('bot_ok') else '❌'})" if d.get("bot") else "")
+                             + f" → {rupees(d['now'])} ({d['move'] * 100:+.1f}%)")
+        elif dt["pending"]:
+            lines.append(f"\n🧠 {dt['pending']} of your buy/sell/hold calls are waiting: each is checked against the bot's a week later.")
         if pr["closed"]:
             lines.append("\n<b>Last closed</b>")
             for c in pr["closed"][-6:][::-1]:
                 lines.append(f"{'🟢' if c['pnl'] > 0 else '🔴'} {display_symbol(c['sym'])} {rupees(c['buy'])} → {rupees(c['sell'])}: "
                              f"{'+' if c['pnl'] >= 0 else '−'}{rupees(abs(c['pnl']))} ({c['reason']})")
         if not pr["open"] and not pr["closed"]:
-            lines.append("\nThe first pretend buys happen at about 9:20 AM on the next trading day.")
-        lines.append("\n<i>Pretend money only. Results are before tax.</i>")
-        return "\n".join(lines), [[("🔄 Refresh", "/practice"), ("📊 Scorecard", "/scorecard")],
-                                  [("⏹ Stop", "/practice off"), ("♻️ Start again", "/practice reset")]]
+            lines.append("\nThe bot's own pretend buys happen at about 9:20 AM on trading days.")
+        lines.append("\nBuy any stock yourself: <code>/practice buy ICICIBANK</code> (add a number for shares)")
+        lines.append("<i>Pretend money only. Results are before tax.</i>")
+        return "\n".join(lines), btns[:6] + [[("🔄 Refresh", "/practice"), ("📊 Scorecard", "/scorecard")],
+                                             [("⏹ Stop", "/practice off"), ("♻️ Start again", "/practice reset")]]
 
     async def c_practice(self, chat_id, args):
         a = args[0].lower() if args else ""
@@ -2021,13 +2057,14 @@ class Bot:
             pr["on"] = False
             self.store.save()
             return await self.send(chat_id, "⏹ Practice mode stopped. /practice on to start again.")
-        elif a in ("buy", "sell"):
+        elif a in ("buy", "sell", "hold"):
             return await self.practice_trade(chat_id, a, args[1:])
         text, btns = await self.practice_text()
         await self.send(chat_id, text, buttons=btns)
 
     async def practice_trade(self, chat_id, action, args):
-        """/practice buy ICICIBANK [qty]  ·  /practice sell ICICIBANK (pretend money only)."""
+        """/practice buy ICICIBANK [qty] · /practice sell ICICIBANK · /practice hold ICICIBANK (pretend money only).
+        Each choice is kept with the bot's advice at that moment, and both are checked a week later."""
         pr = tracker.practice(self.store.data)
         if not pr.get("on"):
             tracker.start(self.store.data)
@@ -2042,17 +2079,37 @@ class Bot:
         sym, q = await self._resolve(chat_id, args)
         if not q:
             return
-        if action == "sell":
+        from . import analysis
+        if action in ("sell", "hold"):
             if sym not in pr.get("open", {}):
-                return await self.send(chat_id, f"You don't hold {display_symbol(sym)} in practice. /practice to see the account.")
+                return await self.send(chat_id, f"You don't hold {display_symbol(sym)} in practice. "
+                                                f"Buy it first: <code>/practice buy {display_symbol(sym)}</code>")
+            try:
+                a = await analysis.analyse(self.engine.source, q, {"qty": pr["open"][sym]["qty"], "avg": pr["open"][sym]["price"]})
+            except Exception:  # noqa: BLE001
+                a = {}
+            bot = a.get("verdict")
+            tracker.record_decision(pr, sym, action.upper(), q.price, bot)
+            same = bot and bot == action.upper()
+            note = (f"\n🤖 The bot says {bot} too." if same else
+                    f"\n🤖 The bot says <b>{bot}</b>. Your call and its call will both be checked in a week." if bot else "")
+            if action == "hold":
+                pr["open"][sym]["hold"] = True
+                self.store.save()
+                t = pr["open"][sym]
+                return await self.send(chat_id, f"🎮 Holding {display_symbol(sym)} at {rupees(q.price)} "
+                                                f"({(q.price / t['price'] - 1) * 100:+.1f}% since you bought). It now stays until "
+                                                f"the stop loss {rupees(t['stop'])}, the target {rupees(t['target'])}, or you sell." + note,
+                                       buttons=[[("💰 Sell it", f"/practice sell {sym}"), ("🎮 Practice account", "/practice")]])
             c = tracker.sell(pr, sym, q.price, "sold by you", self._fees(False))
             self.store.save()
             return await self.send(chat_id, f"🎮 Sold {c['qty']} {display_symbol(sym)} at {rupees(c['sell'])}: "
-                                            f"{'+' if c['pnl'] >= 0 else '−'}{rupees(abs(c['pnl']))} ({c['pct']:+.1f}%) after charges",
-                                   buttons=[[("🎮 Practice account", "/practice")]])
+                                            f"{'+' if c['pnl'] >= 0 else '−'}{rupees(abs(c['pnl']))} ({c['pct']:+.1f}%) after charges"
+                                            + note, buttons=[[("🎮 Practice account", "/practice")]])
         if sym in pr.get("open", {}):
-            return await self.send(chat_id, f"You already hold {display_symbol(sym)} in practice. /practice sell {display_symbol(sym)} first.")
-        from . import analysis, tradefinder
+            return await self.send(chat_id, f"You already hold {display_symbol(sym)} in practice.",
+                                   buttons=[[("💰 Sell", f"/practice sell {sym}"), ("✋ Hold", f"/practice hold {sym}")]])
+        from . import tradefinder
         try:
             a = await analysis.analyse(self.engine.source, q)
         except Exception:  # noqa: BLE001
@@ -2073,8 +2130,9 @@ class Bot:
             tracker.PER_PICK = old
         if not t:
             return await self.send(chat_id, f"Not enough pretend cash for that ({rupees(pr.get('cash', 0))} left).")
-        self.store.save()
         verdict = a.get("verdict")
+        tracker.record_decision(pr, sym, "BUY", q.price, verdict)
+        self.store.save()
         await self.send(chat_id, f"🎮 <b>Practice buy:</b> {t['qty']} {display_symbol(sym)} at {rupees(t['price'])} "
                                  f"({rupees(t['qty'] * t['price'])}, charges {rupees(t['fees'])})\n"
                                  f"🛑 Stop loss {rupees(t['stop'])} · 🎯 Target {rupees(t['target'])}\n"
@@ -2082,7 +2140,8 @@ class Bot:
                                  f"Sell earlier: <code>/practice sell {display_symbol(sym)}</code>"
                                  + (f"\n💡 The bot's advice on it right now: {verdict}" if verdict else "")
                                  + "\n<i>Pretend money only: nothing real is bought.</i>",
-                        buttons=[[("🎮 Practice account", "/practice"), ("💡 Why", f"why:{sym}")]])
+                        buttons=[[("💰 Sell", f"/practice sell {sym}"), ("✋ Hold", f"/practice hold {sym}")],
+                                 [("🎮 Practice account", "/practice"), ("💡 Why", f"why:{sym}")]])
 
     async def practice_job(self, sent: set):
         """Pretend buys of the morning picks at about 9:20, and pretend sells during the day."""
