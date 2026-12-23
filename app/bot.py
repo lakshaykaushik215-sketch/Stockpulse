@@ -268,6 +268,20 @@ class Bot:
                              "Here you can still use /web (your dashboard link), /connect (link your broker) and /status.",
                         reply_markup={"remove_keyboard": True})
 
+    async def clear_old_keyboards(self):
+        """Once per person: take away the old button keyboard (Telegram keeps it on the phone
+        until the bot says so) and send the dashboard link."""
+        done = self.store.root.setdefault("kb_cleared", [])
+        for u in list(self.store.all_users()):
+            if str(u) in done or not str(u).lstrip("-").isdigit():
+                continue
+            try:
+                await self.to_dashboard(int(u))
+                done.append(str(u))
+            except Exception:  # noqa: BLE001
+                log.exception("couldn't clear the old keyboard for %s", u)
+        self.store.save()
+
     def owners(self) -> list[int]:
         """Admins (the owner). Everyone else is a member with their own portfolio."""
         return sorted(set(config.TELEGRAM_ALLOWED_CHAT_IDS) | set(self.store.root["admins"]))
@@ -326,6 +340,8 @@ class Bot:
             {"command": c, "description": d} for c, d in [
                 ("web", "Open my dashboard (everything is there)"), ("connect", "Link my broker"),
                 ("status", "Is the bot working?")]])
+        if DASHBOARD_ONLY:
+            asyncio.create_task(self.clear_old_keyboards())
         asyncio.create_task(self.watchers())
         asyncio.create_task(self.scheduler())
         asyncio.create_task(self.ai_warmup())
