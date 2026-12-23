@@ -231,6 +231,8 @@ class Bot:
             cur += line + "\n"
         chunks.append(cur)
         result = None
+        if _captured(chat_id) is None and not getattr(self, "_no_push", False):
+            asyncio.create_task(self._push(chat_id, text))
         if DASHBOARD_ONLY and _captured(chat_id) is None and (buttons or menu):
             url = self.dash_url(chat_id)
             buttons = [[("📊 Open dashboard", url)]] if url else None
@@ -249,6 +251,13 @@ class Bot:
             result = await self.call("sendMessage", chat_id=chat_id, text=c, parse_mode="HTML",
                                      disable_web_page_preview=True, **extra)
         return result
+
+    async def _push(self, chat_id, text):
+        try:
+            from . import push
+            await push.notify(self.store, str(chat_id), text)
+        except Exception:  # noqa: BLE001
+            log.exception("phone notification failed")
 
     def dash_url(self, chat_id) -> str | None:
         if not config.PUBLIC_URL or not config.PUBLIC_URL.startswith("https://"):
@@ -497,7 +506,7 @@ class Bot:
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
                 "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/buynow": self.c_buynow, "/longterm": self.c_longterm, "/lt": self.c_longterm, "/doctor": self.c_doctor,
-                "/checkup": self.c_doctor, "/build": self.c_build, "/vsnifty": self.c_vsnifty, "/rebalance": self.c_rebalance, "/short": self.c_short, "/backtest": self.c_backtest, "/capital": self.c_capital,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
+                "/checkup": self.c_doctor, "/todo": self.c_todo, "/monthly": self.c_todo, "/goal": self.c_goal, "/harvest": self.c_harvest, "/build": self.c_build, "/vsnifty": self.c_vsnifty, "/rebalance": self.c_rebalance, "/short": self.c_short, "/backtest": self.c_backtest, "/capital": self.c_capital,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -2508,6 +2517,162 @@ class Bot:
                                             + "\n".join(f"• {a['text']}" for a in acts[:5]),
                         buttons=[[("🩺 Full check-up", "/doctor"), ("🌱 Long-term picks", "/longterm")]])
 
+    # ---------- long-term habits: monthly to-do, goal, March tax-free booking, picks record ----------
+    def _risk(self) -> str:
+        d = self.store.data
+        return (d.get("goal") or {}).get("risk") or (d.get("lt_plan") or {}).get("risk") or "balanced"
+
+    async def _values(self, extra=()) -> tuple[dict, dict]:
+        values, prices = {}, {}
+        for s in list(self.store.holdings) + list(extra):
+            q = await self.engine.get(s)
+            if q and q.price:
+                prices[s] = q.price
+                if s in self.store.holdings:
+                    values[s] = self.store.holdings[s]["qty"] * q.price
+        return values, prices
+
+    async def todo_now(self, make: bool = True) -> dict | None:
+        """This month's buys. Made once a month from the monthly amount (goal SIP or set by hand)."""
+        from . import longterm, plan
+        d = self.store.data
+        amt = float(self.store.settings.get("monthly") or 0)
+        month = plan.month_now()
+        cur = d.get("todo")
+        if cur and cur.get("month") == month and cur.get("amount") == amt:
+            return cur
+        if not make or amt < 1000:
+            return cur if cur and cur.get("month") == month else None
+        rk = await self._lt_ranks()
+        plan_stocks = (d.get("lt_plan") or {}).get("stocks") or []
+        cands = [longterm.INDEX_ETF] + plan_stocks + ([r["symbol"] for r in longterm.select(rk, 12)] if rk else [])
+        values, prices = await self._values(cands)
+        items = plan.monthly_todo(amt, self._risk(), values, prices, plan_stocks, rk)
+        d["todo"] = {"month": month, "amount": amt, "items": items}
+        self.store.save()
+        return d["todo"]
+
+    def todo_text(self, t: dict) -> str:
+        done = sum(1 for i in t["items"] if i["done"])
+        lines = [f"<b>🗓 This month's to-do: {rupees(t['amount'])}</b> ({done} of {len(t['items'])} done)"]
+        for n, i in enumerate(t["items"], 1):
+            lines.append(f"{'✅' if i['done'] else '⬜'} {n}. Buy <b>{i['label']}</b>: "
+                         + (f"{i['qty']} × {rupees(i['price'])} = {rupees(i['amount'])}" if i.get("qty") else rupees(i["amount"]))
+                         + f"\n     <i>{i['why']}</i>")
+        lines.append("\nBuy on the same day each month. Tap ✅ when done (the buy is added to your portfolio).")
+        return "\n".join(lines)
+
+    async def c_todo(self, chat_id, args):
+        from . import intent
+        nums = intent._numbers(intent._clean(" ".join(args))) if args else []
+        if args and args[0].lower() == "done" and len(args) > 1 and args[1].isdigit():
+            return await self.todo_done(chat_id, int(args[1]) - 1)
+        if nums:
+            self.store.settings["monthly"] = float(nums[0])
+            self.store.save()
+        t = await self.todo_now()
+        if not t:
+            return await self.send(chat_id, "<b>🗓 Monthly to-do</b>\nHow much do you invest each month? Type it like "
+                                            "<code>monthly 10000</code>, or set a goal and I'll work it out: <code>goal 2000000 10 years</code>")
+        btns = [[(f"✅ Done: {i['label']}", f"/todo done {n}")] for n, i in enumerate(t["items"], 1) if not i["done"]]
+        await self.send(chat_id, self.todo_text(t), buttons=btns or None)
+
+    async def todo_done(self, chat_id, i: int):
+        t = await self.todo_now(make=False)
+        if not t or not (0 <= i < len(t["items"])) or t["items"][i]["done"]:
+            return await self.c_todo(chat_id, [])
+        it = t["items"][i]
+        it["done"] = True
+        if it.get("qty") and it.get("price"):
+            self.store.buy(it["symbol"], it["qty"], it["price"], datetime.now(IST).strftime("%Y-%m-%d"))
+        self.store.save()
+        await self.send(chat_id, f"✅ Added {it.get('qty') or ''} {it['label']} to your portfolio.\n\n" + self.todo_text(t))
+
+    async def c_goal(self, chat_id, args):
+        from . import intent, plan
+        t = intent._clean(" ".join(args))
+        nums = [float(x) for x in intent._numbers(t)]
+        g = self.store.data.get("goal")
+        if len(nums) >= 2:
+            risk = next((r for r in plan.RETURNS if r in t), self._risk())
+            g = {"amount": nums[0], "years": nums[1], "risk": risk, "set": datetime.now(IST).strftime("%Y-%m-%d")}
+            self.store.data["goal"] = g
+        if not g:
+            return await self.send(chat_id, "<b>🎯 Goal planner</b>\nTell me how much and in how many years, like "
+                                            "<code>goal 2000000 10 years</code> (₹20 lakh in 10 years). Add safe or aggressive if you like.")
+        values, _ = await self._values()
+        gp = plan.goal_plan(g["amount"], g["years"], sum(values.values()), g["risk"], float(self.store.settings.get("monthly") or 0))
+        if len(nums) >= 2 and gp["sip_needed"]:
+            self.store.settings["monthly"] = gp["sip_needed"]
+        self.store.save()
+        bar = "🟩" * round(gp["progress"] * 10) + "⬜" * (10 - round(gp["progress"] * 10))
+        big = (lambda x: f"₹{x / 1e7:g} crore" if x >= 1e7 else f"₹{x / 1e5:g} lakh" if x >= 1e5 else rupees(x))
+        lines = [f"<b>🎯 Goal: {big(round(g['amount'], -3))} in {g['years']:g} years</b> ({g['risk']}, about {gp['rate'] * 100:.0f}% a year)",
+                 f"{bar} {gp['progress'] * 100:.0f}%  (you have {rupees(gp['now'])})", "",
+                 f"👉 Invest <b>{rupees(gp['sip_needed'])} a month</b> to get there." if gp["sip_needed"] else
+                 "👉 What you have should get there by itself. Keep holding!",
+                 "That amount is now your monthly to-do."]
+        await self.send(chat_id, "\n".join(lines), buttons=[[("🗓 This month's to-do", "/todo")]])
+
+    async def harvest_now(self):
+        from . import plan
+        values, prices = await self._values()
+        return plan.harvest(self.store.holdings, self.store.lots, prices, self.store.data.get("trades", []))
+
+    def harvest_text(self, h: dict) -> str:
+        lines = [f"<b>🧾 Book tax-free profit (FY {h['fy']})</b>",
+                 f"Long-term profit up to ₹1.25 lakh a year is tax-free. You can still book {rupees(h['room'])} this year.",
+                 "Sell these, and buy the same shares back the next day:"]
+        lines += [f"• {i['label']}: sell {i['qty']:g} at about {rupees(i['price'])} (profit {rupees(i['gain'])})" for i in h["sells"]]
+        lines.append(f"\nThis books {rupees(h['booked'])} profit tax-free and saves about {rupees(h['saves'])} tax later. "
+                     "You keep the same shares. Best done in March, before the year ends on 31 March.")
+        return "\n".join(lines)
+
+    async def c_harvest(self, chat_id, args):
+        h = await self.harvest_now()
+        if not h:
+            return await self.send(chat_id, "🧾 Nothing to book right now: no shares held over a year with a profit, "
+                                            "or this year's tax-free ₹1.25 lakh is already used.")
+        await self.send(chat_id, self.harvest_text(h))
+
+    async def habits_job(self, sent: set):
+        """1st trading day of the month: the to-do. 10 March: the tax-free booking reminder."""
+        from . import plan
+        now = datetime.now(IST)
+        if now.weekday() >= 5 or not (now.hour == 9 and 35 <= now.minute < 50):
+            return
+        uid, month = self.store.uid, now.strftime("%Y-%m")
+        d = self.store.data
+        if now.day <= 7 and self.store.settings.get("monthly") and d.get("todo_sent") != month and f"{uid} {month} todo" not in sent:
+            sent.add(f"{uid} {month} todo")
+            if self.market_traded_today():
+                d["todo_sent"] = month
+                t = await self.todo_now()
+                if t and t["items"]:
+                    await self.send(self.store.chat_id, self.todo_text(t), buttons=[[("🗓 Open to-do", "/todo")]])
+        if plan.is_march() and now.day >= 10 and d.get("harvest_sent") != now.year and f"{uid} harvest" not in sent:
+            sent.add(f"{uid} harvest")
+            d["harvest_sent"] = now.year
+            self.store.save()
+            h = await self.harvest_now()
+            if h:
+                await self.send(self.store.chat_id, self.harvest_text(h))
+
+    async def lt_track_job(self):
+        """Once a month: save the long-term picks and the Nifty, to show later how they really did."""
+        from . import longterm, plan, pool
+        month = plan.month_now()
+        track = self.store.root.setdefault("lt_track", [])
+        if any(t["month"] == month for t in track) or not longterm.ranks():
+            return
+        try:
+            nd = await pool.daily(self.engine.source, "^NSEI")
+            nifty = nd[-1][1] if nd else None
+        except Exception:  # noqa: BLE001
+            nifty = None
+        if plan.track_add(track, month, longterm.select(longterm.ranks(), 12), nifty):
+            self.store.save()
+
     async def practice_job(self, sent: set):
         """Pretend buys of the morning picks at about 9:20, and pretend sells during the day."""
         pr = (self.store.data.get("practice") or {})
@@ -3322,6 +3487,10 @@ class Bot:
         sent: set[str] = set()
         while True:
             await asyncio.sleep(30)
+            try:
+                await self.lt_track_job()
+            except Exception:  # noqa: BLE001
+                log.exception("long-term picks record")
             for uid in self.store.all_users():
                 with self.store.as_user(uid):
                     try:
@@ -3333,6 +3502,7 @@ class Bot:
                         await self.advice_updates(sent)
                         await self.practice_job(sent)
                         await self.rebalance_job(sent)
+                        await self.habits_job(sent)
                         await self.crash_job(sent)
                         await self.scorecard_job(sent)
                         await self.news_job(sent)

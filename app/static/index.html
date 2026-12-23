@@ -5,6 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 100 100%27%3E%3Ctext y=%27.9em%27 font-size=%2790%27%3E📈%3C/text%3E%3C/svg%3E">
 <title>StockPulse · Live Indian market tracker</title>
+<link rel="manifest" href="/manifest.json">
+<meta name="theme-color" content="#2563eb">
+<link rel="apple-touch-icon" href="/icon-192.png">
 <meta name="claude:search" content="A live stock market dashboard for Indian stocks with a scrolling ticker tape of indices and holdings. Track a portfolio with live prices, day change and profit and loss, search stocks, view an intraday chart and read stock news. Similar to a broker or Tickertape style portfolio tracker.">
 <style>
   :root {
@@ -204,6 +207,7 @@
   </section>
 
   <nav class="quick">
+    <a href="#habit-card">🗓 This month</a>
     <a href="#lt-card">🩺 Check-up</a>
     <a href="#lt-card">🌱 Long-term picks</a>
     <a href="#build-card">🏗 Build portfolio</a>
@@ -220,6 +224,7 @@
       <input id="do-text" autocomplete="off" placeholder="e.g. should I sell infy · buy tcs 5 3500 · alert itc below 400">
       <button class="btn">Go</button>
     </form>
+    <div class="abtns" id="app-btns" style="margin-top:8px"></div>
     <div class="do-tabs" id="do-tabs"></div>
     <div class="do-btns" id="do-btns"></div>
     <input type="file" id="do-file" accept=".csv,.xlsx,.xlsm,.txt" hidden>
@@ -227,6 +232,10 @@
   </section>
 
   <div style="display:grid; gap:16px; min-width:0">
+    <section class="card" id="habit-card">
+      <h2>🗓 My monthly plan <small>goal, this month's buys, tax</small></h2>
+      <div id="habits"><div class="empty">Loading…</div></div>
+    </section>
     <section class="card" id="lt-card">
       <h2>🌱 My long-term portfolio <small>check-up and best picks</small></h2>
       <div id="lt"><div class="empty">Loading…</div></div>
@@ -636,7 +645,7 @@ async function loadPicks() {
 }
 // ---------------- Do anything: every bot feature as a button ----------------
 const DO_GROUPS = {
-  "🌱 Long term": [["🩺 Check-up", "/doctor"], ["🌱 Long-term picks", "/longterm"], ["🏗 Build plan", "fill:build 500000 balanced"],
+  "🌱 Long term": [["🗓 This month's to-do", "/todo"], ["🎯 Goal planner", "fill:goal 2000000 10 years"], ["🧾 Tax-free profit", "/harvest"], ["🩺 Check-up", "/doctor"], ["🌱 Long-term picks", "/longterm"], ["🏗 Build plan", "fill:build 500000 balanced"],
     ["🆚 vs Nifty", "/vsnifty"], ["⚖️ Rebalance", "/rebalance"], ["🏭 Sectors", "/sectors"], ["🏦 Mutual funds", "/mf"],
     ["🔁 SIP", "/sip"], ["🧾 Tax saver", "/taxsaver"], ["📉 Growth chart", "/growth"]],
   "💼 My stocks": [["📊 Portfolio", "/portfolio"], ["💡 Advice", "/advice"], ["➕ Add stock", "fill:INFY 10 1500"],
@@ -724,6 +733,85 @@ document.addEventListener("change", async (e) => {
 });
 drawDo();
 
+// ---------------- phone app: install + notifications ----------------
+let installEvt = null;
+const b64u = (s) => { const p = "=".repeat((4 - (s.length % 4)) % 4), r = atob((s + p).replace(/-/g, "+").replace(/_/g, "/")); return Uint8Array.from([...r].map((c) => c.charCodeAt(0))); };
+async function drawAppBtns() {
+  if (demo) { $("app-btns").innerHTML = ""; return; }
+  let h = "";
+  if (installEvt) h += `<button class="btn" id="install-btn">📲 Add to home screen</button> `;
+  const can = "serviceWorker" in navigator && "PushManager" in window && "Notification" in window;
+  if (can && Notification.permission !== "denied") {
+    let on = false;
+    try { const reg = await navigator.serviceWorker.ready; on = !!(await reg.pushManager.getSubscription()) && Notification.permission === "granted"; } catch {}
+    h += on ? `<span class="muted">🔔 Phone notifications are on</span>` : `<button class="btn ghost" id="notify-btn">🔔 Turn on phone notifications</button>`;
+  }
+  $("app-btns").innerHTML = h;
+}
+if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").then(drawAppBtns).catch(() => {});
+window.addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); installEvt = e; drawAppBtns(); });
+window.addEventListener("appinstalled", () => { installEvt = null; drawAppBtns(); });
+document.addEventListener("click", async (e) => {
+  if (e.target.id === "install-btn" && installEvt) { installEvt.prompt(); await installEvt.userChoice.catch(() => {}); installEvt = null; drawAppBtns(); }
+  if (e.target.id === "notify-btn") {
+    e.target.disabled = true;
+    try {
+      if (await Notification.requestPermission() !== "granted") throw new Error("Notifications were not allowed");
+      const reg = await navigator.serviceWorker.ready, { key } = await api("/api/push/key");
+      const sub = (await reg.pushManager.getSubscription()) || await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64u(key) });
+      await api("/api/push/subscribe", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ subscription: sub.toJSON() }) });
+      drawAppBtns();
+    } catch (err) { $("app-btns").innerHTML = `<span class="muted">🔕 ${esc(err.message || err)}. You can allow notifications in your browser's site settings.</span>`; }
+  }
+});
+
+async function loadHabits() {
+  const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+  let d; try { d = await api("/api/habits"); } catch { $("habits").innerHTML = `<div class="empty">Couldn't load.</div>`; return; }
+  let h = "";
+  const gp = d.goal_plan;
+  if (gp) {
+    const pc = Math.round(gp.progress * 100);
+    h += `<div class="todo">🎯 Goal: ${r(gp.goal)} in ${gp.years} years</div>
+      <div style="background:var(--bg);border:1px solid var(--line);border-radius:999px;height:12px;overflow:hidden;margin:6px 0"><div style="width:${Math.max(2, pc)}%;height:100%;background:var(--up)"></div></div>
+      <div class="muted">${pc}% there (you have ${r(gp.now)}). ${gp.sip_needed ? `Invest <b>${r(gp.sip_needed)} a month</b> (about ${Math.round(gp.rate * 100)}% a year expected, ${esc(gp.risk)}).` : "What you have should get there by itself."}</div>`;
+  } else {
+    h += `<div class="muted">Set a goal and I'll work out the monthly amount.</div>`;
+  }
+  h += `<form class="build-form" id="goal-form"><input name="amt" type="number" min="10000" step="10000" placeholder="Goal amount (₹)" required>
+    <input name="yrs" type="number" min="1" max="40" placeholder="Years" required>
+    <select name="risk"><option value="safe">🛡 Safe</option><option value="balanced" selected>⚖️ Balanced</option><option value="aggressive">🚀 Aggressive</option></select>
+    <button class="btn">${gp ? "Change goal" : "Set goal"}</button></form>`;
+  const t = d.todo;
+  if (t && t.items.length) {
+    h += `<div class="todo" style="margin-top:10px">🗓 This month's to-do: ${r(t.amount)}</div>` + t.items.map((i, n) => `<div class="pick" style="display:flex;justify-content:space-between;gap:8px;align-items:center">
+      <div><b>${i.done ? "✅" : "⬜"} ${esc(i.label)}</b> ${i.qty ? `${i.qty} × ${r(i.price)} = ${r(i.amount)}` : r(i.amount)}<div class="muted" style="font-size:12.5px">${esc(i.why)}</div></div>
+      ${i.done ? "" : `<button class="btn" data-todo="${n + 1}">✅ Done</button>`}</div>`).join("")
+      + `<div class="fine">Buy on the same day each month. ✅ Done adds the buy to your portfolio.</div>`;
+  } else {
+    h += `<form class="build-form" id="monthly-form" style="margin-top:10px"><input name="m" type="number" min="1000" step="500" placeholder="Monthly amount (₹)" value="${d.monthly || ""}" required><button class="btn">Make this month's to-do</button></form>`;
+  }
+  if (d.harvest) h += `<div class="todo" style="margin-top:10px">🧾 Tax-free profit: book ${r(d.harvest.booked)}${d.march ? " this month" : " (best in March)"}</div>
+      <ul class="facts">${d.harvest.sells.map((x) => `<li>Sell ${x.qty} ${esc(x.label)} at about ${r(x.price)}, buy back next day</li>`).join("")}</ul>
+      <div class="muted" style="font-size:12.5px">Saves about ${r(d.harvest.saves)} tax later; you keep the same shares.</div>`;
+  $("habits").innerHTML = h;
+}
+document.addEventListener("submit", async (e) => {
+  const f = e.target;
+  if (f.id !== "goal-form" && f.id !== "monthly-form") return;
+  e.preventDefault();
+  const v = new FormData(f);
+  const text = f.id === "goal-form" ? `/goal ${v.get("amt")} ${v.get("yrs")} ${v.get("risk")}` : `/todo ${v.get("m")}`;
+  await api("/api/do", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) }).catch(() => {});
+  loadHabits();
+});
+document.addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-todo]"); if (!b) return;
+  b.disabled = true;
+  await api("/api/do", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "/todo done " + b.dataset.todo }) }).catch(() => {});
+  loadHabits();
+});
+
 async function loadVsNifty() {
   try { const v = await api("/api/vsnifty"); if (v && v.you != null) { const d = v.you - v.nifty;
     $("s-vs").textContent = (d >= 0 ? "+" : "") + d.toFixed(1) + "%"; $("s-vs").className = "value num " + (d >= 0 ? "up" : "down");
@@ -766,6 +854,7 @@ async function loadLongTerm(run) {
   h += `<div style="font-size:13px;margin-top:10px"><b>Top long-term picks</b> <span class="muted">(of ${d.ranked})</span></div>`
     + d.picks.map((p) => `<div class="pick" data-sym="${esc(p.symbol)}"><div><b>${esc(p.label)}</b> ${r(p.price)} <span class="muted">· ${esc(p.sector)}</span>${p.held ? " <small>(you own it)</small>" : ""}</div>
       ${p.why.length ? `<div class="muted" style="font-size:12.5px">${p.why.map(esc).join(", ")}</div>` : ""}</div>`).join("");
+  if (d.track && d.track.length) h += `<div style="font-size:13px;margin-top:10px"><b>📒 How past picks really did</b></div><ul class="facts">${d.track.slice(0, 6).map((t) => `<li>${esc(t.month)} picks: ${t.picks >= 0 ? "+" : ""}${t.picks}%${t.nifty != null ? ` vs Nifty ${t.nifty >= 0 ? "+" : ""}${t.nifty}% ${t.beat ? "✅" : "❌"}` : ""}</li>`).join("")}</ul>`;
   if (d.low && d.low.length) h += `<div style="font-size:13px;margin-top:10px"><b>💰 Low-price stocks</b> <span class="muted">(under ₹${d.low_price}, passed a safety check · riskier, keep under 10% of your money)</span></div>`
     + d.low.map((p) => `<div class="pick" data-sym="${esc(p.symbol)}"><div><b>${esc(p.label)}</b> ${r(p.price)} <span class="muted">· ${esc(p.sector)}</span>${p.held ? " <small>(you own it)</small>" : ""}</div>
       ${p.why.length ? `<div class="muted" style="font-size:12.5px">${p.why.map(esc).join(", ")}</div>` : ""}</div>`).join("");
@@ -992,6 +1081,10 @@ function startDemo() {
         picks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, sector: "Banks", why: ["high return on equity (17%)", "strong year (+21%)"], held: false },
                 { symbol: "BHARTIARTL.NS", label: "BHARTIARTL", price: Q["BHARTIARTL.NS"].price, sector: "Telecom", why: ["profit growing 30%", "steady price"], held: false }] };
     if (u.pathname === "/api/do" || u.pathname === "/api/upload") return { replies: [{ text: "<b>Demo mode</b>\nOn your real dashboard this runs the same feature as the bot and shows the answer here.", buttons: [[["📊 Portfolio", "/portfolio"]]] }] };
+    if (u.pathname === "/api/habits") return { monthly: 10000, march: false, goal: { amount: 2000000, years: 10, risk: "balanced" },
+        goal_plan: { goal: 2000000, years: 10, risk: "balanced", rate: 0.12, now: 29000, sip_needed: 8400, progress: 0.015, projected: 2100000, on_track: true },
+        todo: { month: "2026-12", amount: 10000, items: [{ symbol: "NIFTYBEES.NS", label: "NIFTYBEES", qty: 23, price: 280, amount: 6440, done: false, why: "index fund: the steady base" },
+          { symbol: "ICICIBANK.NS", label: "ICICIBANK", qty: 2, price: 1250, amount: 2500, done: true, why: "below its share of your plan" }] }, harvest: null };
     if (u.pathname === "/api/vsnifty") return { you: 16.2, nifty: 13.1, since: "2024-05-01" };
     if (u.pathname === "/api/build") { const amt = +u.searchParams.get("amount"); return { ready: true, split: [0.55, 0.35, 0.10], index: { amount: amt * 0.55, units: Math.floor(amt * 0.55 / 280), price: 280 },
         stock_amount: amt * 0.35, trade_amount: amt * 0.1, sip: null, stocks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", qty: Math.floor(amt * 0.035 / Q["ICICIBANK.NS"].price), price: Q["ICICIBANK.NS"].price, cost: amt * 0.035, sector: "Banks" }] }; }
@@ -1010,12 +1103,12 @@ function startDemo() {
   } };
   const b = $("banner"); b.style.display = "block";
   b.innerHTML = "<b>Demo preview:</b> these are simulated prices and holdings. Run the StockPulse app on your computer to see your real portfolio with live NSE/BSE prices.";
-  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(); loadVsNifty(); loadScore(); select("RELIANCE.NS");
+  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(); loadHabits(); loadVsNifty(); loadScore(); select("RELIANCE.NS");
 }
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(1); loadVsNifty(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(1); loadHabits(); loadVsNifty(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
 </script>
 </body>
 </html>

@@ -34,6 +34,9 @@ good great cool okie okiee okayy done hii bye haan han accha acha theek thik""".
 
 # (words that must appear, command, needs a stock: True / False / None = optional)
 RULES = [
+    (("goal", "target amount", "i want to have", "retire", "crore in", "lakh in"), "/goal", "numbers"),
+    (("to do", "todo", "to-do", "monthly", "every month", "har mahine", "this month buy", "what to buy this month"), "/todo", "numbers"),
+    (("tax free", "tax-free", "harvest", "book profit tax", "1.25 lakh"), "/harvest", False),
     (("check my portfolio", "portfolio check", "check up", "checkup", "doctor", "portfolio health", "rebalance",
       "what should i change", "improve my portfolio", "fix my portfolio", "diversif"), "/doctor", False),
     (("build", "make a portfolio", "make me a portfolio", "create portfolio", "new portfolio", "where to invest",

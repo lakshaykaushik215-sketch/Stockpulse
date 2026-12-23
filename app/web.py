@@ -32,6 +32,29 @@ class Holding(BaseModel):
     price: float | None = None
 
 
+PUBLIC_FILES = {"/manifest.json", "/sw.js", "/icon-192.png", "/icon-512.png"}
+MANIFEST = {"name": "StockPulse", "short_name": "StockPulse", "start_url": "/", "display": "standalone",
+            "background_color": "#f5f7fa", "theme_color": "#2563eb", "description": "Your long-term stock portfolio",
+            "icons": [{"src": "/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable"},
+                      {"src": "/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable"}]}
+SW = """self.addEventListener("install", () => self.skipWaiting());
+self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener("fetch", () => {});
+self.addEventListener("push", (e) => {
+  let d = {}; try { d = e.data.json(); } catch { d = { title: "StockPulse", body: e.data ? e.data.text() : "" }; }
+  e.waitUntil(self.registration.showNotification(d.title || "StockPulse", { body: d.body || "", icon: "/icon-192.png",
+    badge: "/icon-192.png", data: { url: d.url || "/" } }));
+});
+self.addEventListener("notificationclick", (e) => {
+  e.notification.close();
+  e.waitUntil(self.clients.matchAll({ type: "window" }).then((cs) => {
+    for (const c of cs) { if ("focus" in c) return c.focus(); }
+    return self.clients.openWindow(e.notification.data.url || "/");
+  }));
+});
+"""
+
+
 def create_app(engine: PriceEngine, store: Store) -> FastAPI:
     app = FastAPI(title="StockPulse", docs_url=None, redoc_url=None, openapi_url=None)
     legacy = config.dashboard_key()
@@ -57,7 +80,7 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
     @app.middleware("http")
     async def guard(request: Request, call_next):
         path = request.url.path
-        if path == "/healthz" or path.startswith("/broker/"):
+        if path in PUBLIC_FILES or path == "/healthz" or path.startswith("/broker/"):
             return await call_next(request)
         qk = request.query_params.get("key")
         uid = who(qk, request.cookies.get("sp_key"))
@@ -117,6 +140,34 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "quotes": quotes, "portfolio": portfolio_summary(store, engine.quotes),
                 "watchlist": store.watchlist, "indices": list(config.INDICES),
                 "plans": store.data.get("plans") or {}, "advice": store.data.get("advice_state") or {}}
+
+    @app.get("/manifest.json")
+    async def manifest():
+        return JSONResponse(MANIFEST, media_type="application/manifest+json")
+
+    @app.get("/sw.js")
+    async def sw():
+        from fastapi.responses import Response
+        return Response(SW, media_type="text/javascript", headers={"Cache-Control": "no-cache"})
+
+    @app.get("/icon-{size}.png")
+    async def icon(size: int):
+        if size not in (192, 512):
+            raise HTTPException(404)
+        return FileResponse(STATIC / f"icon-{size}.png", media_type="image/png")
+
+    @app.get("/api/push/key")
+    async def push_key():
+        from . import push
+        return {"key": await asyncio.to_thread(push.public_key, store)}
+
+    @app.post("/api/push/subscribe")
+    async def push_subscribe(body: dict):
+        from . import push
+        if not push.subscribe(store, body.get("subscription") or {}):
+            raise HTTPException(400, "Bad subscription")
+        n = await push.notify(store, store.uid, "🔔 Notifications are on\nYour alerts will show up on this phone.")
+        return {"ok": True, "sent": n}
 
     @app.get("/")
     async def index():
@@ -187,6 +238,22 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
             raise HTTPException(400, "Type something")
         b, uid = _bot()
         return {"replies": await b.run_for_web(uid, text)}
+
+    @app.get("/api/habits")
+    async def api_habits():
+        """The monthly to-do, the goal and the tax-free booking, for the dashboard card."""
+        from . import plan
+        b, uid = _bot()
+        store.use(uid)
+        t = await b.todo_now()
+        g = store.data.get("goal")
+        gp = None
+        if g:
+            values, _ = await b._values()
+            gp = plan.goal_plan(g["amount"], g["years"], sum(values.values()), g["risk"], float(store.settings.get("monthly") or 0))
+        h = await b.harvest_now()
+        return {"monthly": store.settings.get("monthly") or 0, "todo": t, "goal": g, "goal_plan": gp, "harvest": h,
+                "march": plan.is_march()}
 
     @app.post("/api/upload")
     async def api_upload(request: Request, name: str, mode: str = ""):
@@ -262,6 +329,24 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "capital": cap, "capital_set": bool(store.settings.get("capital")), "fear": tf.get("fear"),
                 "rejected": tf.get("rejected", [])[:4], "market": tf.get("market")}
 
+    async def _track():
+        from . import plan, pool
+        tr = store.root.get("lt_track") or []
+        if not tr:
+            return []
+        syms = {x for t in tr for x in t["picks"]}
+        prices = {}
+        for x in syms:
+            q = engine.quotes.get(x) or await engine.get(x)
+            if q and q.price:
+                prices[x] = q.price
+        try:
+            nd = await pool.daily(engine.source, "^NSEI")
+            nn = (engine.quotes.get("^NSEI").price if engine.quotes.get("^NSEI") else None) or (nd[-1][1] if nd else None)
+        except Exception:  # noqa: BLE001
+            nn = None
+        return plan.track_report(tr, prices, nn)
+
     @app.get("/api/longterm")
     async def api_longterm(run: int = 0):
         """Long-term picks and the portfolio check-up. Without run=1 only what is already worked out."""
@@ -284,7 +369,7 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         return {"ready": True, "picks": [{"symbol": r["symbol"], "label": display_symbol(r["symbol"]), "price": r["price"],
                                           "sector": r["sector"], "why": r["why"], "rank": r["rank"],
                                           "held": r["symbol"] in hold} for r in top],
-                "backtest": longterm.backtest_report(), "ranked": len(rk),
+                "backtest": longterm.backtest_report(), "ranked": len(rk), "track": await _track(),
                 "low": [{"symbol": r["symbol"], "label": display_symbol(r["symbol"]), "price": r["price"], "sector": r["sector"],
                          "why": r["why"], "held": r["symbol"] in hold} for r in longterm.low_picks(rk, 5)], "low_price": longterm.LOW_PRICE,
                 "doctor": {"score": d["score"], "flags": d["flags"], "actions": [a["text"] for a in d["actions"]], "plan": d["plan"],
