@@ -34,6 +34,14 @@ good great cool okie okiee okayy done hii bye haan han accha acha theek thik""".
 
 # (words that must appear, command, needs a stock: True / False / None = optional)
 RULES = [
+    (("check my portfolio", "portfolio check", "check up", "checkup", "doctor", "portfolio health", "rebalance",
+      "what should i change", "improve my portfolio", "fix my portfolio", "diversif"), "/doctor", False),
+    (("build", "make a portfolio", "make me a portfolio", "create portfolio", "new portfolio", "where to invest",
+      "how to invest", "invest "), "/build", "numbers"),
+    (("beat nifty", "beating nifty", "beating the nifty", "vs nifty", "compare with nifty", "better than nifty"),
+     "/vsnifty", False),
+    (("long term", "longterm", "long-term", "hold for years", "multibagger", "best stocks", "good stocks",
+      "profitable stocks", "which shares", "which stocks"), "/longterm", False),
     (("portfolio", "my stocks", "holdings", "how am i doing", "my profit", "my loss", "p&l", "pnl"), "/portfolio", False),
     (("practice", "pretend", "paper", "dummy", "demo trade"), "/practice", None),
     (("buy now", "what to buy", "what should i buy", "kya kharid", "kya khareed", "trade idea", "any trade",
@@ -117,6 +125,9 @@ def parse(text: str) -> tuple[str, list[str]] | None:
             return cmd, []
         if cmd == "/capital":
             return cmd, nums[:1]
+        if needs == "numbers":
+            risk = next((r for r in ("safe", "balanced", "aggressive") if r in t), "")
+            return cmd, nums[:2] + ([risk] if risk else [])
         if needs is True and not stock:
             continue
         if needs is False:

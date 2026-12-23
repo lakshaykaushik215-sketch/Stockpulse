@@ -237,6 +237,32 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "capital": cap, "capital_set": bool(store.settings.get("capital")), "fear": tf.get("fear"),
                 "rejected": tf.get("rejected", [])[:4], "market": tf.get("market")}
 
+    @app.get("/api/longterm")
+    async def api_longterm(run: int = 0):
+        """Long-term picks and the portfolio check-up. Without run=1 only what is already worked out."""
+        from . import longterm, sectors
+        rk = longterm.ranks()
+        if run and not rk:
+            rk = await longterm.ensure(engine.source)
+        if not rk:
+            return {"ready": False}
+        hold = {s: h for s, h in store.holdings.items() if not s.startswith("^")}
+        prices = {s: engine.quotes[s].price for s in hold if s in engine.quotes and engine.quotes[s].price}
+        secmap = {}
+        for s in hold:
+            try:
+                secmap[s] = await sectors.sector_of(engine.source, s)
+            except Exception:  # noqa: BLE001
+                secmap[s] = "Other"
+        d = longterm.doctor(hold, prices, {s: store.lots(s) for s in hold}, rk, secmap) if hold else None
+        top = longterm.select(rk, 12)
+        return {"ready": True, "picks": [{"symbol": r["symbol"], "label": display_symbol(r["symbol"]), "price": r["price"],
+                                          "sector": r["sector"], "why": r["why"], "rank": r["rank"],
+                                          "held": r["symbol"] in hold} for r in top],
+                "backtest": longterm.backtest_report(), "ranked": len(rk),
+                "doctor": {"score": d["score"], "flags": d["flags"], "actions": [a["text"] for a in d["actions"]],
+                           "index_weight": d["index_weight"]} if d and d["score"] is not None else None}
+
     @app.get("/api/backtest")
     async def api_backtest():
         from . import backtest

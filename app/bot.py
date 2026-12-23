@@ -97,6 +97,11 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /scorecard — was the advice right? Each piece of advice is checked a week later (also sent every Sunday at 10 AM)
 /practice — try the morning picks with pretend money first (₹1,00,000, nothing real is traded)
 /buynow — "Buy now?": a trade only when the signals agree, with entry, stop loss and target (reward at least 2× the risk), or "no trade today"
+/longterm — 🌱 long-term picks: the best ~12 of about 135 big stocks on profits, fair price and steady strength (ranked daily)
+/doctor — 🩺 portfolio check-up: too much in one stock or sector, weak stocks, what to trim, keep or add (tax-smart)
+/build 500000 balanced — 🏗 a full portfolio plan for your money: index fund + quality stocks + trading money, with share counts (safe / balanced / aggressive; add a monthly SIP amount at the end)
+/vsnifty — are you beating the Nifty? Your yearly return vs the same money in the Nifty on the same days
+/rebalance off — stop the monthly rebalance message (on the first trading day of each month)
 /backtest — how the "Buy now?" rules did on the last 2 years of real prices
 /capital 200000 — your trading money, so "Buy now?" says how many shares to buy (about 1% risk per trade)
 /practice buy ICICIBANK — buy a stock with pretend money (add a number for shares); /practice sell ICICIBANK or /practice hold ICICIBANK. Your calls are checked against the bot's a week later
@@ -120,13 +125,15 @@ You also get automatic alerts when a holding moves sharply, when a price alert h
 Your portfolio is private: other people using this bot can't see it."""
 
 
-MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["🎯 Buy now?", "🌅 Today's picks"],
-             ["🔍 Find stock", "➕ Add stock"], ["💸 Sell now?", "🛑 Stop loss"], ["⚙️ More"]]
+MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["🌱 Long-term picks", "🩺 Check-up"],
+             ["🎯 Buy now?", "🌅 Today's picks"], ["🔍 Find stock", "➕ Add stock"],
+             ["💸 Sell now?", "🛑 Stop loss"], ["🏗 Build portfolio", "⚙️ More"]]
 MENU_ACTIONS = {"📊 Portfolio": "/portfolio", "💡 Advice": "/advice", "📈 Market": "/market", "📰 News": "/news",
                 "🔍 Find stock": "ask:find", "➕ Add stock": "ask:add", "📅 Events": "/events",
                 "📉 Growth": "/growth", "🔔 Alerts": "/alerts", "⚙️ More": "/more",
                 "👁 Watchlist": "/watchlist", "💸 Sell now?": "/sellnow", "🛑 Stop loss": "/plans",
-                "🌅 Today's picks": "/picks", "🎯 Buy now?": "/buynow"}
+                "🌅 Today's picks": "/picks", "🎯 Buy now?": "/buynow",
+                "🌱 Long-term picks": "/longterm", "🩺 Check-up": "/doctor", "🏗 Build portfolio": "/build"}
 ASK_PROMPTS = {
     "find": ("🔍 Type a stock name or symbol, like <code>Reliance</code> or <code>TCS</code>", "/p "),
     "add": ("➕ Send the stock, quantity and buy price, like <code>INFY 10 1500</code>.\n"
@@ -272,6 +279,7 @@ class Bot:
                 ("menu", "Show the buttons"), ("portfolio", "My stocks and profit"),
                 ("advice", "Buy, hold or sell?"), ("p", "Price of a stock: /p RELIANCE"),
                 ("sellnow", "Real profit if I sell now"), ("plans", "Stop loss and targets"),
+                ("longterm", "Long-term picks"), ("doctor", "Portfolio check-up"), ("build", "Build a portfolio plan"),
                 ("buynow", "Should I buy now? Trade plan"), ("practice", "Practice with pretend money"),
                 ("picks", "Today's buy ideas"), ("type", "Examples of what you can just type"), ("more", "Everything else"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
@@ -395,7 +403,8 @@ class Bot:
                 "/buyat": self.c_buyat, "/trail": self.c_trail, "/plans": self.c_plans, "/levels": self.c_plans,
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
-                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/buynow": self.c_buynow, "/backtest": self.c_backtest, "/capital": self.c_capital,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
+                "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/buynow": self.c_buynow, "/longterm": self.c_longterm, "/lt": self.c_longterm, "/doctor": self.c_doctor,
+                "/checkup": self.c_doctor, "/build": self.c_build, "/vsnifty": self.c_vsnifty, "/rebalance": self.c_rebalance, "/backtest": self.c_backtest, "/capital": self.c_capital,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -1885,6 +1894,11 @@ class Bot:
                 await backtest.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
             except Exception:  # noqa: BLE001
                 log.exception("backtest")
+            from . import longterm
+            try:
+                await longterm.ensure(self.engine.source, self._universe_extra())
+            except Exception:  # noqa: BLE001
+                log.exception("long-term ranks")
             try:
                 await asyncio.wait_for(signals.delivery_history(), 300)
             except Exception:  # noqa: BLE001
@@ -2161,6 +2175,201 @@ class Bot:
                                  + "\n<i>Pretend money only: nothing real is bought.</i>",
                         buttons=[[("💰 Sell", f"/practice sell {sym}"), ("✋ Hold", f"/practice hold {sym}")],
                                  [("🎮 Practice account", "/practice"), ("💡 Why", f"why:{sym}")]])
+
+    # ---------- long-term portfolio ----------
+    async def _lt_ranks(self, chat_id=None):
+        from . import longterm
+        if not longterm.ranks() and chat_id is not None:
+            await self.send(chat_id, "🌱 Ranking about 135 big stocks on profits, price and strength… about a minute the first time today.")
+        return await longterm.ensure(self.engine.source, self._universe_extra())
+
+    async def c_longterm(self, chat_id, args):
+        from . import longterm
+        rk = await self._lt_ranks(chat_id)
+        if not rk:
+            return await self.send(chat_id, "Couldn't rank the stocks right now (no price data). Try again in a while.")
+        held = set(self.store.holdings)
+        top = longterm.select(rk, 12)
+        lines = ["<b>🌱 Long-term picks</b> (to hold for a year or more)",
+                 f"<i>About {len(rk)} big NSE stocks ranked on strong profits (35%), fair price (20%), steady strength "
+                 "over 12 months (30%) and calm price (15%). Stocks in a long fall are left out; at most 3 per sector.</i>", ""]
+        for i, r in enumerate(top, 1):
+            lines.append(f"{i}. <b>{display_symbol(r['symbol'])}</b> {rupees(r['price'])} · {r['sector']}"
+                         + (" · ✅ you own it" if r["symbol"] in held else "")
+                         + (f"\n    {', '.join(r['why'])}" if r["why"] else ""))
+        bt = longterm.backtest_report()
+        if bt:
+            lines.append(f"\n🧪 <b>Tested on {bt['years']} years</b> (price part only: strength + calm, top 15, monthly): "
+                         f"{bt['cagr'] * 100:+.1f}% a year vs Nifty {bt['nifty_cagr'] * 100:+.1f}%; worst fall "
+                         f"{bt['max_dd'] * 100:.0f}% vs Nifty {bt['nifty_max_dd'] * 100:.0f}%.")
+        lines.append("\n<i>Buy slowly (for example over 3 months) and hold. Ideas, not guarantees.</i>")
+        btns = [[(f"💡 {display_symbol(r['symbol'])}"[:20], f"/advice {r['symbol']}") for r in top[i:i + 3]]
+                for i in range(0, min(6, len(top)), 3)]
+        btns.append([("🏗 Build my portfolio", "/build"), ("🩺 Check my portfolio", "/doctor")])
+        await self.send(chat_id, "\n".join(lines), buttons=btns)
+
+    async def doctor_report(self) -> dict:
+        from . import longterm, sectors
+        rk = await self._lt_ranks()
+        hold = {s: h for s, h in self.store.holdings.items() if not s.startswith("^")}
+        prices, secmap = {}, {}
+        for s in hold:
+            q = await self.engine.get(s)
+            if q and q.price:
+                prices[s] = q.price
+            try:
+                secmap[s] = await sectors.sector_of(self.engine.source, s)
+            except Exception:  # noqa: BLE001
+                secmap[s] = "Other"
+        lots = {s: self.store.lots(s) for s in hold}
+        return longterm.doctor(hold, prices, lots, rk, secmap)
+
+    async def c_doctor(self, chat_id, args):
+        if not self.store.holdings:
+            return await self.send(chat_id, "🩺 Add your stocks first (➕ Add stock, or send your broker's file), "
+                                            "or build a new portfolio with /build.", buttons=[[("🏗 Build portfolio", "/build")]])
+        await self.send(chat_id, "🩺 Checking your portfolio…")
+        d = await self.doctor_report()
+        if d["score"] is None:
+            return await self.send(chat_id, "Couldn't value your stocks right now. Try again in a minute.")
+        face = "🟢" if d["score"] >= 75 else "🟠" if d["score"] >= 50 else "🔴"
+        lines = [f"<b>🩺 Portfolio check-up: {face} {d['score']}/100</b>",
+                 f"{d['stocks']} stocks · {rupees(d['total'])} · index fund {d['index_weight'] * 100:.0f}%"]
+        top_secs = sorted(d["sectors"].items(), key=lambda x: -x[1])[:4]
+        lines.append("Sectors: " + ", ".join(f"{k} {v * 100:.0f}%" for k, v in top_secs))
+        if d["flags"]:
+            lines.append("\n<b>What to watch</b>")
+            lines += [f"⚠️ {f}" for f in d["flags"][:8]]
+        else:
+            lines.append("\n✅ Nicely spread out, and no weak stocks found.")
+        if d["actions"]:
+            lines.append("\n<b>What to do</b>")
+            lines += [f"{'✂️' if a['do'] == 'trim' else '🔁' if a['do'] == 'review' else '➕' if a['do'] == 'add' else '✅'} {a['text']}"
+                      for a in d["actions"][:8]]
+        lines.append("\n<i>Rules used: under 20% in one stock, under 35% in one sector, 8–15 stocks, a Nifty index fund "
+                     "as the base, weak = bottom 30% of the long-term ranking. Selling after 1 year is taxed 12.5% instead of 20%.</i>")
+        btns = []
+        for a in d["actions"]:
+            if a["do"] == "review" and a.get("alt"):
+                btns.append([(f"💡 {display_symbol(a['symbol'])}"[:20], f"/advice {a['symbol']}"),
+                             (f"🌱 {display_symbol(a['alt'])}"[:20], f"/advice {a['alt']}")])
+        btns = btns[:3] + [[("🌱 Long-term picks", "/longterm"), ("🆚 vs Nifty", "/vsnifty")]]
+        await self.send(chat_id, "\n".join(lines), buttons=btns)
+
+    async def c_build(self, chat_id, args):
+        from . import intent, longterm
+        txt = " ".join(args).lower()
+        nums = [float(x) for x in intent._numbers(intent._clean(txt))]
+        risk = next((r for r in longterm.PROFILES if r in txt), None) or \
+            ("safe" if "low" in txt else "aggressive" if "high" in txt else "balanced")
+        capital = nums[0] if nums else float(self.store.settings.get("capital") or 0)
+        monthly = nums[1] if len(nums) > 1 else 0.0
+        if capital < 5000:
+            return await self.send(chat_id, "<b>🏗 Build a long-term portfolio</b>\nTell me how much money and how much risk:\n"
+                                            "• <code>/build 500000 safe</code>\n• <code>/build 5l balanced</code>\n"
+                                            "• <code>/build 300000 aggressive 10000</code> (last number = monthly SIP)\n\n"
+                                            "Safe: 70% index fund, 25% in 8 stocks, 5% trading\n"
+                                            "Balanced: 55% index fund, 35% in 10 stocks, 10% trading\n"
+                                            "Aggressive: 40% index fund, 45% in 12 stocks, 15% trading",
+                                   buttons=[[("🛡 ₹5 lakh safe", "/build 500000 safe"), ("⚖️ ₹5 lakh balanced", "/build 500000 balanced")],
+                                            [("🚀 ₹5 lakh aggressive", "/build 500000 aggressive")]])
+        rk = await self._lt_ranks(chat_id)
+        if not rk:
+            return await self.send(chat_id, "Couldn't rank the stocks right now. Try again in a while.")
+        prices = {}
+        for s in [longterm.INDEX_ETF] + [r["symbol"] for r in longterm.select(rk, 12)]:
+            q = await self.engine.get(s)
+            if q and q.price:
+                prices[s] = q.price
+        b = longterm.build_plan(capital, risk, rk, prices, set(self.store.holdings), monthly)
+        iw, sw, tw = b["split"]
+        lines = [f"<b>🏗 Your {risk} portfolio plan for {rupees(capital)}</b>", "",
+                 f"<b>1. Nifty 50 index fund: {rupees(b['index']['amount'])} ({iw * 100:.0f}%)</b>",
+                 (f"   Buy {b['index']['units']} units of NIFTYBEES at about {rupees(b['index']['price'])}"
+                  if b["index"]["units"] else "   NIFTYBEES (an ETF) or any Nifty 50 index mutual fund"),
+                 "   The steady base: the 50 biggest companies, low cost.", "",
+                 f"<b>2. Quality stocks: {rupees(b['stock_amount'])} ({sw * 100:.0f}%), about equal in each</b>"]
+        for r in b["stocks"]:
+            lines.append(f"   • <b>{display_symbol(r['symbol'])}</b>: {r['qty']} shares × {rupees(r['price'])} = {rupees(r['cost'])}"
+                         f" · {r['sector']}" + (" (you own it)" if r["held"] else ""))
+        lines += ["", f"<b>3. Trading money: {rupees(b['trade_amount'])} ({tw * 100:.0f}%)</b>",
+                  "   Only for 🎯 Buy now? trades, with a stop loss on every trade (saved as your trading money, so "
+                  "Buy now? sizes trades from it; change with /capital)."]
+        if b["sip"]:
+            lines += ["", f"<b>Monthly SIP {rupees(monthly)}</b>: {rupees(b['sip']['index'])} into the index fund, "
+                          f"{rupees(b['sip']['stocks'])} into the stock with the smallest share that month"]
+        lines += ["", "<b>How to do it</b>",
+                  "• Buy over 2–3 months (a third each month), not all on one day.",
+                  "• Hold stocks a year or more: lower tax (12.5% instead of 20%).",
+                  "• Each month the bot checks it and tells you if a stock should be swapped (/rebalance).",
+                  "<i>Ideas, not guarantees. Stocks can fall; the index part keeps the ride smoother.</i>"]
+        self.store.settings["capital"] = round(capital * tw)
+        self.store.data["lt_plan"] = {"day": datetime.now(IST).strftime("%Y-%m-%d"), "risk": risk, "capital": capital,
+                                      "stocks": [r["symbol"] for r in b["stocks"]]}
+        self.store.save()
+        await self.send(chat_id, "\n".join(lines),
+                        buttons=[[("🎮 Try it in practice first", "/practice"), ("🌱 Why these?", "/longterm")]])
+
+    async def c_vsnifty(self, chat_id, args):
+        from . import journey, longterm, pool
+        for s in list(self.store.holdings):
+            await self.engine.get(s)
+        j = journey.build(self.store, self.engine.quotes)
+        t = j["totals"]
+        nd = await pool.daily(self.engine.source, "^NSEI")
+        r = longterm.vs_nifty(j.get("flows") or [], j.get("flows_today"), t["value_now"], nd)
+        if not r:
+            return await self.send(chat_id, "🆚 I need buy dates for all your stocks to compare fairly. "
+                                            "Send your broker's tradebook file, or set dates with <code>/buydate INFY 2024-03-15</code>.")
+        diff = r["you"] - r["nifty"]
+        lines = [f"<b>🆚 You vs the Nifty</b> (since {datetime.strptime(r['since'], '%Y-%m-%d').strftime('%b %Y')})",
+                 f"Your yearly return: <b>{r['you']:+.1f}%</b>",
+                 f"Same money in the Nifty on the same days: <b>{r['nifty']:+.1f}%</b>",
+                 f"Your stocks are worth {rupees(r['value'])}; in the Nifty it would be {rupees(r['nifty_value'])}.", ""]
+        if diff >= 2:
+            lines.append(f"✅ You're beating the Nifty by {diff:.1f}% a year. Keep the winners, keep spreading out.")
+        elif diff > -2:
+            lines.append("➖ About the same as the Nifty. A Nifty index fund would give this with less work and risk.")
+        else:
+            lines.append(f"⚠️ You're behind the Nifty by {-diff:.1f}% a year. Putting more into a Nifty index fund and "
+                         "fewer, stronger stocks usually helps. See /doctor.")
+        lines.append("<i>Dividends are not included on either side.</i>")
+        await self.send(chat_id, "\n".join(lines), buttons=[[("🩺 Check-up", "/doctor"), ("🏗 Build portfolio", "/build")]])
+
+    async def c_rebalance(self, chat_id, args):
+        st = self.store.settings
+        if args and args[0].lower() in ("on", "off"):
+            st["rebalance"] = args[0].lower()
+            self.store.save()
+        on = st.get("rebalance", "on") != "off"
+        await self.send(chat_id, f"🔁 Monthly rebalance check is <b>{'on' if on else 'off'}</b>. "
+                                 "On the first trading day of each month at 9:30 AM it checks your portfolio and tells you "
+                                 "what to trim, swap or add.", buttons=[[("Turn off" if on else "Turn on",
+                                                                         "/rebalance off" if on else "/rebalance on"),
+                                                                        ("🩺 Check now", "/doctor")]])
+
+    async def rebalance_job(self, sent: set):
+        """First trading day of the month, 9:30 AM: the check-up, only if something should change."""
+        now = datetime.now(IST)
+        if now.weekday() >= 5 or now.day > 7 or not (now.hour == 9 and 30 <= now.minute < 45):
+            return
+        if not self.store.holdings or self.store.settings.get("rebalance", "on") == "off":
+            return
+        month = now.strftime("%Y-%m")
+        key = f"{self.store.uid} {month} rebalance"
+        if key in sent or self.store.data.get("rebalance_sent") == month:
+            return
+        sent.add(key)
+        if not self.market_traded_today():
+            return
+        self.store.data["rebalance_sent"] = month
+        d = await self.doctor_report()
+        acts = [a for a in d.get("actions", []) if a["do"] != "keep"]
+        if not acts:
+            return await self.send(self.store.chat_id, f"🔁 Monthly check: your portfolio looks fine ({d['score']}/100). Nothing to change.")
+        await self.send(self.store.chat_id, f"<b>🔁 Monthly rebalance check: {d['score']}/100</b>\n"
+                                            + "\n".join(f"• {a['text']}" for a in acts[:5]),
+                        buttons=[[("🩺 Full check-up", "/doctor"), ("🌱 Long-term picks", "/longterm")]])
 
     async def practice_job(self, sent: set):
         """Pretend buys of the morning picks at about 9:20, and pretend sells during the day."""
@@ -2981,6 +3190,7 @@ class Bot:
                         await self.picks_job(sent)
                         await self.advice_updates(sent)
                         await self.practice_job(sent)
+                        await self.rebalance_job(sent)
                         await self.crash_job(sent)
                         await self.scorecard_job(sent)
                         await self.news_job(sent)
@@ -3062,6 +3272,7 @@ class Bot:
         rows = [[("📊 Scorecard", "/scorecard"), ("🎮 Practice mode", "/practice")],
                 [("📈 Market", "/market"), ("📈 My journey", "/journey")],
                 [("🧪 Backtest (2 years)", "/backtest"), ("💼 My trading money", "/capital")],
+                [("🆚 Am I beating the Nifty?", "/vsnifty"), ("🏗 Build portfolio", "/build")],
                 [("👁 Watchlist", "/watchlist"), ("📰 News", "/news")],
                 [("📅 Events", "/events"), ("📉 Growth chart", "/growth")],
                 [("🔔 Price alerts", "/alerts"), ("💰 Profit & tax", "/pnl")],

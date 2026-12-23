@@ -181,6 +181,7 @@
 
   <nav class="quick">
     <a href="#holdings-card">💡 Advice</a>
+    <a href="#lt-card">🌱 Long-term</a>
     <a href="#buynow-card">🎯 Buy now?</a>
     <a href="#picks-card">🌅 Today's picks</a>
     <a href="#plans-card">🛑 Stop loss</a>
@@ -257,6 +258,10 @@
   <div style="display:grid; gap:16px; align-content:start; min-width:0">
     <section class="card detail" id="detail">
       <div class="empty">Pick a stock from your holdings, watchlist, the ticker or search.</div>
+    </section>
+    <section class="card" id="lt-card">
+      <h2>🌱 Long-term portfolio <small>check-up and picks</small></h2>
+      <div id="lt"><div class="empty">Loading…</div></div>
     </section>
     <section class="card" id="buynow-card">
       <h2>🎯 Buy now? <small>only when the signals agree</small></h2>
@@ -579,6 +584,27 @@ async function loadPicks() {
     + `<div class="fine">Checked ${p.checked} stocks. Tap one for its full advice.</div>`
     : `<div class="empty">No stock passed every 5-day check today. Waiting is fine on days like this.</div>`;
 }
+async function loadLongTerm(run) {
+  const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
+  let d;
+  try { d = await api("/api/longterm" + (run ? "?run=1" : "")); } catch { $("lt").innerHTML = `<div class="empty">Couldn't load.</div>`; return; }
+  if (!d.ready) { $("lt").innerHTML = `<div class="muted">Ranks about 135 big stocks on profits, fair price and steady strength, and checks your portfolio.</div><div class="abtns"><button class="btn" id="lt-run">🌱 Check now</button></div>`; return; }
+  let h = "";
+  if (d.doctor) {
+    const c = d.doctor.score >= 75 ? "up" : d.doctor.score >= 50 ? "" : "down";
+    h += `<div class="todo ${c}">🩺 Check-up: ${d.doctor.score}/100</div>`
+      + (d.doctor.flags.length ? `<ul class="facts">${d.doctor.flags.slice(0, 5).map((f) => `<li>⚠️ ${esc(f)}</li>`).join("")}</ul>` : `<div class="muted">Nicely spread out, no weak stocks found.</div>`)
+      + (d.doctor.actions.length ? `<div style="font-size:13px;margin-top:6px"><b>What to do</b></div><ul class="facts">${d.doctor.actions.slice(0, 5).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : "");
+  }
+  h += `<div style="font-size:13px;margin-top:10px"><b>Top long-term picks</b> <span class="muted">(of ${d.ranked})</span></div>`
+    + d.picks.map((p) => `<div class="pick" data-sym="${esc(p.symbol)}"><div><b>${esc(p.label)}</b> ${r(p.price)} <span class="muted">· ${esc(p.sector)}</span>${p.held ? " <small>(you own it)</small>" : ""}</div>
+      ${p.why.length ? `<div class="muted" style="font-size:12.5px">${p.why.map(esc).join(", ")}</div>` : ""}</div>`).join("");
+  const bt = d.backtest;
+  if (bt) h += `<div class="fine">🧪 Price part tested on ${bt.years} years: ${(bt.cagr * 100).toFixed(1)}% a year vs Nifty ${(bt.nifty_cagr * 100).toFixed(1)}%.</div>`;
+  h += `<div class="fine">Plan for your money in Telegram: /build 500000 balanced. Ideas, not guarantees.</div>`;
+  $("lt").innerHTML = h;
+}
+document.addEventListener("click", (e) => { if (e.target && e.target.id === "lt-run") loadLongTerm(1); });
 async function loadBuyNow(run) {
   const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
   if (run) $("buynow").innerHTML = `<div class="empty">Checking about 90 stocks: chart, trade-setup model, market, sector, news, company numbers and results dates…</div>`;
@@ -791,6 +817,10 @@ function startDemo() {
         ideas: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", held: false, hit: 0.41, pro: ["price trend", "market & sector", "news", "trade-setup model"], con: [],
           plan: { entry: p, stop: +(p * 0.97).toFixed(2), target: +(p * 1.065).toFixed(2), risk_pct: 3.0, reward_pct: 6.5, rr: 2.2 },
           size: { qty: Math.floor(1000 / (p * 0.03)), cost: Math.floor(1000 / (p * 0.03)) * p, loss_at_stop: 1000 } }], fear: { vix: 13.2, word: "normal" } }; }
+    if (u.pathname === "/api/longterm") return { ready: true, ranked: 135, backtest: { years: 3.9, cagr: 0.142, nifty_cagr: 0.118 },
+        doctor: { score: 62, flags: ["31% of your money is in INFY (safer: under 20%)", "No Nifty index fund"], actions: ["Trim INFY to about 15–20% of your money", "Add a Nifty 50 index fund or ETF (like NIFTYBEES) as a steady base"] },
+        picks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, sector: "Banks", why: ["high return on equity (17%)", "strong year (+21%)"], held: false },
+                { symbol: "BHARTIARTL.NS", label: "BHARTIARTL", price: Q["BHARTIARTL.NS"].price, sector: "Telecom", why: ["profit growing 30%", "steady price"], held: false }] };
     if (u.pathname === "/api/backtest") return { report: { chosen: "market", variants: { market: { trades: 640, win: 0.52, avg: 0.0041 } } } };
     if (u.pathname === "/api/picks") return { ready: true, day: "demo", checked: 62, buys: [
         { symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, r5: 0.037, up_days: 4, stop: Q["ICICIBANK.NS"].price * 0.965, lo: Q["ICICIBANK.NS"].price * 0.97, hi: Q["ICICIBANK.NS"].price * 1.035, ai: 0.56, trend: "up", support: Q["ICICIBANK.NS"].price * 0.95 },
@@ -806,12 +836,12 @@ function startDemo() {
   } };
   const b = $("banner"); b.style.display = "block";
   b.innerHTML = "<b>Demo preview:</b> these are simulated prices and holdings. Run the StockPulse app on your computer to see your real portfolio with live NSE/BSE prices.";
-  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadScore(); select("RELIANCE.NS");
+  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(); loadScore(); select("RELIANCE.NS");
 }
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
 </script>
 </body>
 </html>

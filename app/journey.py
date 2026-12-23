@@ -160,6 +160,7 @@ def build(store, quotes: dict, today: str | None = None, divs: dict | None = Non
                 undated = True            # can't work out a fair yearly return without buy dates
     if undated:
         flows = []
+    raw_flows = list(flows)
     if flows and value_now:
         flows.append((td, value_now))
     yearly = xirr(flows) if flows else None
@@ -218,7 +219,7 @@ def build(store, quotes: dict, today: str | None = None, divs: dict | None = Non
                    "best_sell": max(sold, key=lambda r: r["profit"]) if sold else None,
                    "worst_sell": min(sold, key=lambda r: r["profit"]) if sold else None,
                    "yearly_return": yearly},
-        "tips": tips,
+        "tips": tips, "flows": raw_flows, "flows_today": td,
     }
 
 
