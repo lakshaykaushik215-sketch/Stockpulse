@@ -1,3 +1,4 @@
+import time
 import os
 from pathlib import Path
 
@@ -70,6 +71,7 @@ def display_symbol(sym: str) -> str:
 
 # Heartbeat of the Telegram bot's message loop: /healthz reports a problem when it stops,
 # so Render restarts the server by itself.
+PROCESS_START = time.time()
 BOT_HEARTBEAT = {"t": None, "started": None}
 
 

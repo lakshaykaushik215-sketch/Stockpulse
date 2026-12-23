@@ -104,7 +104,8 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
             from fastapi.responses import JSONResponse
             return JSONResponse({"ok": False, "bot": "stopped"}, status_code=503)
         return {"ok": True, "bot": "running" if hb.get("t") else hb.get("error", "starting"),
-                "memory_mb": round(config.memory_mb() or 0)}
+                "memory_mb": round(config.memory_mb() or 0),
+                "uptime_min": round((time.time() - config.PROCESS_START) / 60)}
 
     def snapshot() -> dict:
         view = engine.quotes
