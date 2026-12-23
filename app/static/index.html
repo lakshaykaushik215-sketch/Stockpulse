@@ -586,10 +586,13 @@ function adviceHtml(sym) {
   if (a.stop) facts.push(`🛑 Stop loss: ${r(a.stop)} (${pct(a.stop, price).toFixed(0)}%)`);
   if (ch) { const bad = ch.checks.find((x) => !x.ok); facts.push(`📚 Chart: ${esc(ch.trend)} trend · ${bad ? "⚠️ " + esc(bad.text) : "✅ fits this advice"}`); }
   if (ai.team && ai.call_prob != null) facts.push(`🤖 AI team: ${Math.round(ai.call_prob * 100)}% chance it's higher in ${ai.horizon || 5} days (${ai.weight >= 0.99 ? "counts fully" : ai.weight > 0 ? "counts a little" : "just for info"})`);
+  const tg = a.targets || {}, tn = { "1m": "1 month", "3m": "3 months", "1y": "1 year" };
+  if (Object.keys(tg).length) facts.push(`🎯 Realistic targets: ${Object.entries(tg).map(([k, v]) => `${tn[k]} <b>${r(v.price)}</b> (${v.target >= 0 ? "+" : ""}${Math.round(v.target)}%)`).join(" · ")} <span class="muted">(in the last 3 years it rose this much at some point, half the time)</span>`);
   const btns = [];
   const plan = state?.plans?.[sym] || {};
   if (a.held) {
     if (a.stop) btns.push(plan.sl && Math.abs(plan.sl - a.stop) < 0.5 ? `<button class="btn ghost" disabled>✓ Stop set ${r(plan.sl)}</button>` : `<button class="btn" data-setlvl="${esc(sym)}" data-kind="sl" data-val="${a.stop}">🛑 Set stop ${r(a.stop)}</button>`);
+    if (tg["3m"] && !(plan.target && Math.abs(plan.target - tg["3m"].price) < 0.5)) btns.push(`<button class="btn" data-setlvl="${esc(sym)}" data-kind="target" data-val="${tg["3m"].price}">🎯 3-month target ${r(tg["3m"].price)}</button>`);
     if (a.target) btns.push(plan.target && Math.abs(plan.target - a.target) < 0.5 ? `<button class="btn ghost" disabled>✓ Target set ${r(plan.target)}</button>` : `<button class="btn" data-setlvl="${esc(sym)}" data-kind="target" data-val="${a.target}">🎯 Set target ${r(a.target)}</button>`);
   } else if (o.week && o.week[0] < price) {
     btns.push(`<button class="btn" data-setlvl="${esc(sym)}" data-kind="buy" data-val="${o.week[0]}">🛒 Alert me at ${r(o.week[0])}</button>`);

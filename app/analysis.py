@@ -232,8 +232,15 @@ async def analyse(source, quote, holding: dict | None = None, deep: bool = False
             confidence = "medium"
         if chart.get("stop") and outlook is not None:
             outlook["chart_stop"] = chart["stop"]
+    tg = None
+    if deep:
+        try:
+            from . import targets
+            tg = await targets.for_symbol(source, sym, price)
+        except Exception:  # noqa: BLE001
+            __import__("logging").getLogger(__name__).exception("targets")
     return {"symbol": sym, "verdict": verdict, "score": round(score, 1), "confidence": confidence,
-            "outlook": outlook,
+            "outlook": outlook, "targets": tg,
             "parts": {k: round(v, 2) for k, v in parts.items()}, "reasons": reasons, "personal": personal,
             "formula": {"score": formula["score"], "verdict": formula["verdict"]},
             "ai": ai, "ai_lines": ai_lines, "claude": claude, "claude_on": llm.enabled(), "chart": chart,

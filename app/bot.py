@@ -131,6 +131,12 @@ MENU_ROWS = [["📊 Portfolio", "🩺 Check-up"], ["🌱 Long-term picks", "🏗
              ["💡 Advice", "🆚 vs Nifty"], ["🔍 Find stock", "➕ Add stock"], ["🎯 Short trades", "⚙️ More"]]
 # When the dashboard runs a command, replies go into this list instead of Telegram.
 CAPTURE: contextvars.ContextVar = contextvars.ContextVar("capture", default=None)
+# Telegram only sends alerts now; everything else is done on the dashboard. These still work
+# in Telegram: getting the dashboard link, linking a broker (keys never go through the web page)
+# and the owner's user management.
+DASHBOARD_ONLY = __import__("os").environ.get("STOCKPULSE_TELEGRAM_FULL") != "1"
+TELEGRAM_KEEP = {"/web", "/dashboard", "/connect", "/link", "/broker", "/linkangel", "/disconnect", "/unlinkangel",
+                 "/login", "/sync", "/cancel", "/status", "/invite", "/users", "/removeuser"}
 WEB_BLOCKED = {"/connect", "/link", "/broker", "/linkangel", "/login", "/disconnect", "/unlinkangel",
                "/invite", "/removeuser", "/users", "/web", "/dashboard", "/live", "/stop"}
 
@@ -225,12 +231,17 @@ class Bot:
             cur += line + "\n"
         chunks.append(cur)
         result = None
+        if DASHBOARD_ONLY and _captured(chat_id) is None and (buttons or menu):
+            url = self.dash_url(chat_id)
+            buttons = [[("📊 Open dashboard", url)]] if url else None
+            menu = False
         chunks = [c for c in chunks if c.strip()]
         for i, c in enumerate(chunks):
             extra = {}
             if buttons and i == len(chunks) - 1:
                 rows = buttons if isinstance(buttons[0], list) else [buttons]
-                extra["reply_markup"] = {"inline_keyboard": [[{"text": t, "callback_data": d[:64]} for t, d in row]
+                extra["reply_markup"] = {"inline_keyboard": [[{"text": t, "url": d} if d.startswith("https://")
+                                                              else {"text": t, "callback_data": d[:64]} for t, d in row]
                                                              for row in rows if row]}
             elif menu and i == len(chunks) - 1:
                 extra["reply_markup"] = {"keyboard": [[{"text": t} for t in row] for row in MENU_ROWS],
@@ -238,6 +249,24 @@ class Bot:
             result = await self.call("sendMessage", chat_id=chat_id, text=c, parse_mode="HTML",
                                      disable_web_page_preview=True, **extra)
         return result
+
+    def dash_url(self, chat_id) -> str | None:
+        if not config.PUBLIC_URL or not config.PUBLIC_URL.startswith("https://"):
+            return None
+        key = config.dashboard_key(str(chat_id))
+        return f"{config.PUBLIC_URL}/?key={key}" if key else config.PUBLIC_URL
+
+    async def to_dashboard(self, chat_id):
+        """Telegram is for alerts now: point every other message to the dashboard, and take the
+        old button keyboard away."""
+        url = self.dash_url(chat_id)
+        link = (f'<a href="{html.escape(url)}">open your dashboard</a>' if url
+                else f"open the dashboard (http://localhost:{config.WEB_PORT})")
+        await self.call("sendMessage", chat_id=chat_id, parse_mode="HTML", disable_web_page_preview=True,
+                        text=f"📊 Everything is on your dashboard now: {link}.\n\nType or tap there just like here. "
+                             "I'll keep sending your alerts (stop loss, targets, price alerts, morning brief) in this chat.\n\n"
+                             "Here you can still use /web (your dashboard link), /connect (link your broker) and /status.",
+                        reply_markup={"remove_keyboard": True})
 
     def owners(self) -> list[int]:
         """Admins (the owner). Everyone else is a member with their own portfolio."""
@@ -295,13 +324,8 @@ class Bot:
         self.store.on_change = self.schedule_backup
         await self.call("setMyCommands", commands=[
             {"command": c, "description": d} for c, d in [
-                ("menu", "Show the buttons"), ("portfolio", "My stocks and profit"),
-                ("advice", "Buy, hold or sell?"), ("p", "Price of a stock: /p RELIANCE"),
-                ("sellnow", "Real profit if I sell now"), ("plans", "Stop loss and targets"),
-                ("doctor", "Portfolio check-up"), ("longterm", "Long-term picks"), ("build", "Build a portfolio plan"),
-                ("vsnifty", "Am I beating the Nifty?"), ("short", "Short trades (small part)"),
-                ("buynow", "Should I buy now? Trade plan"), ("practice", "Practice with pretend money"),
-                ("picks", "Today's buy ideas"), ("type", "Examples of what you can just type"), ("more", "Everything else"), ("help", "All commands")]])
+                ("web", "Open my dashboard (everything is there)"), ("connect", "Link my broker"),
+                ("status", "Is the bot working?")]])
         asyncio.create_task(self.watchers())
         asyncio.create_task(self.scheduler())
         asyncio.create_task(self.ai_warmup())
@@ -395,6 +419,12 @@ class Bot:
     # ---------- commands ----------
     async def handle(self, chat_id: int, text: str, msg_id: int | None = None):
         self.store.use(chat_id)
+        if DASHBOARD_ONLY and _captured(chat_id) is None:
+            first = (text.split() or [""])[0].lower().split("@")[0]
+            st = self.convo.get(chat_id)
+            if first not in TELEGRAM_KEEP and not (st and st.get("step") != "ask" and not text.startswith("/")):
+                self.convo.pop(chat_id, None)
+                return await self.to_dashboard(chat_id)
         if text in MENU_ACTIONS:                  # a tap on the menu keyboard
             self.convo.pop(chat_id, None)
             action = MENU_ACTIONS[text]
@@ -923,11 +953,14 @@ class Bot:
                             if o.get("ai_range") else ""))
         stop, target = self.suggested_levels(a, q.price)
         if target:
-            lines.append(f"🎯 Target: {rupees(target)} ({(target / q.price - 1) * 100:+.0f}%)")
+            lines.append(f"📈 Chart target: {rupees(target)} ({(target / q.price - 1) * 100:+.0f}%)")
         elif o.get("week"):
             lines.append("🎯 Near its 52-week high: room to rise is unclear")
         if stop:
             lines.append(f"🛑 Stop loss: {rupees(stop)} ({(stop / q.price - 1) * 100:+.0f}%)")
+        if a.get("targets"):
+            from . import targets as tgm
+            lines.append(tgm.line(a["targets"], rupees) + "\n    <i>(in the last 3 years it rose this much at some point, half the time)</i>")
         ch = a.get("chart")
         if ch:
             bad = next((x for x in ch["checks"] if not x["ok"]), None)
@@ -955,6 +988,9 @@ class Bot:
                 r.append((f"🛑 Set stop {rupees(stop)}", f"/stoploss {sym} {stop:.2f}"))
             if target:
                 r.append((f"🎯 Set target {rupees(target)}", f"/target {sym} {target:.2f}"))
+            t3 = (a.get("targets") or {}).get("3m")
+            if t3 and (not target or abs(t3["price"] / target - 1) > 0.02):
+                r.append((f"🎯 3-month target {rupees(t3['price'])}", f"/target {sym} {t3['price']:.2f}"))
             if r:
                 rows.append(r)
             if not (chk and a["verdict"] == "SELL" and chk["profitable"]):
