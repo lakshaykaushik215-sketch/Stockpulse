@@ -104,6 +104,26 @@
   .verdict { display: inline-block; font-weight: 750; padding: 3px 10px; border-radius: 6px; margin-right: 8px; }
   .verdict.BUY { background: var(--up-bg); color: var(--up); } .verdict.SELL { background: var(--down-bg); color: var(--down); }
   .verdict.HOLD { background: rgba(214,160,20,.16); color: #b8860b; }
+  #do-card { grid-column: 1 / -1; }
+  .do-row { display: flex; gap: 8px; margin-top: 4px; }
+  .do-row input { flex: 1; min-width: 0; font-size: 15px; }
+  .do-tabs { display: flex; gap: 6px; overflow-x: auto; margin: 12px 0 8px; padding-bottom: 2px; }
+  .do-tabs button { flex: 0 0 auto; border: 1px solid var(--line); background: var(--bg); color: var(--muted); border-radius: 999px;
+                    padding: 6px 12px; font-weight: 650; font-size: 13px; cursor: pointer; white-space: nowrap; }
+  .do-tabs button.on { color: #fff; background: var(--accent); border-color: var(--accent); }
+  .do-btns { display: flex; flex-wrap: wrap; gap: 8px; }
+  .do-btns button, .reply-btns button { border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 10px;
+                    padding: 9px 12px; font-size: 13.5px; font-weight: 600; cursor: pointer; }
+  .do-btns button:hover, .reply-btns button:hover { border-color: var(--accent); color: var(--accent); }
+  #do-out { display: grid; gap: 10px; margin-top: 12px; }
+  #do-out:empty { display: none; }
+  .reply { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; background: var(--bg); font-size: 14px;
+           white-space: pre-wrap; overflow-wrap: anywhere; }
+  .reply .asked { color: var(--muted); font-size: 12px; margin-bottom: 4px; white-space: normal; }
+  .reply img { max-width: 100%; border-radius: 8px; margin-top: 6px; }
+  .reply code { cursor: pointer; background: var(--card); border-radius: 4px; padding: 0 3px; }
+  .reply-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; white-space: normal; }
+  .reply-btns button { padding: 6px 10px; font-size: 12.5px; }
   .quick { grid-column: 1 / -1; display: flex; gap: 8px; overflow-x: auto; -webkit-overflow-scrolling: touch; padding-bottom: 2px; }
   .quick a { flex: 0 0 auto; text-decoration: none; color: var(--text); background: var(--card); border: 1px solid var(--line);
              border-radius: 999px; padding: 8px 14px; font-weight: 600; font-size: 13.5px; white-space: nowrap; }
@@ -193,6 +213,18 @@
     <a href="#short-trades">🎯 Short trades</a>
     <a href="/api/export.xlsx" id="dl-excel">📥 Download Excel</a>
   </nav>
+
+  <section class="card" id="do-card">
+    <h2>🧭 Do anything <small>tap a button, or type in plain words</small></h2>
+    <form class="do-row" id="do-form">
+      <input id="do-text" autocomplete="off" placeholder="e.g. should I sell infy · buy tcs 5 3500 · alert itc below 400">
+      <button class="btn">Go</button>
+    </form>
+    <div class="do-tabs" id="do-tabs"></div>
+    <div class="do-btns" id="do-btns"></div>
+    <input type="file" id="do-file" accept=".csv,.xlsx,.xlsm,.txt" hidden>
+    <div id="do-out"></div>
+  </section>
 
   <div style="display:grid; gap:16px; min-width:0">
     <section class="card" id="lt-card">
@@ -599,6 +631,96 @@ async function loadPicks() {
     + `<div class="fine">Checked ${p.checked} stocks. Tap one for its full advice.</div>`
     : `<div class="empty">No stock passed every 5-day check today. Waiting is fine on days like this.</div>`;
 }
+// ---------------- Do anything: every bot feature as a button ----------------
+const DO_GROUPS = {
+  "🌱 Long term": [["🩺 Check-up", "/doctor"], ["🌱 Long-term picks", "/longterm"], ["🏗 Build plan", "fill:build 500000 balanced"],
+    ["🆚 vs Nifty", "/vsnifty"], ["⚖️ Rebalance", "/rebalance"], ["🏭 Sectors", "/sectors"], ["🏦 Mutual funds", "/mf"],
+    ["🔁 SIP", "/sip"], ["🧾 Tax saver", "/taxsaver"], ["📉 Growth chart", "/growth"]],
+  "💼 My stocks": [["📊 Portfolio", "/portfolio"], ["💡 Advice", "/advice"], ["➕ Add stock", "fill:INFY 10 1500"],
+    ["➖ Record a sale", "fill:sell INFY 5 1600"], ["💸 Sell now?", "/sellnow"], ["🔍 Find stock", "fill:reliance"],
+    ["👁 Watchlist", "/watchlist"], ["📈 Journey", "/journey"], ["🧾 Profit & tax", "/pnl"], ["📜 Trades", "/trades"],
+    ["📅 Results dates", "/events"], ["📤 Upload Excel/CSV", "file"], ["📥 Download Excel", "/export"],
+    ["📈 Market", "/market"], ["📰 News", "/news"]],
+  "🔔 Alerts": [["🛑 Stop loss & targets", "/plans"], ["🔔 Price alerts", "/alerts"], ["➕ New price alert", "fill:alert TCS above 3600"],
+    ["📉 Crash alert", "/crashalert"], ["🏔 52-week highs", "/highs"], ["⚡ Big moves", "/movealert"],
+    ["💡 Advice updates", "/adviceupdates"], ["🕘 News time", "/newstime"], ["🔄 Price updates", "/updates"]],
+  "🎯 Short trades": [["🎯 Buy now?", "/buynow"], ["🌅 Today's picks", "/picks"], ["🎮 Practice", "/practice"],
+    ["📊 Scorecard", "/scorecard"], ["🧪 Backtest", "/backtest"], ["💰 Trading money", "/capital"], ["☀️ Morning brief", "/brief"]],
+  "⚙️ Settings": [["⚙️ Settings", "/settings"], ["🩻 Status", "/status"], ["🤖 AI models", "/aimodels"],
+    ["🏦 My broker", "/mybroker"], ["📋 Last import", "/lastimport"], ["❓ All features", "/help"]],
+};
+let doGroup = Object.keys(DO_GROUPS)[0];
+function drawDo() {
+  $("do-tabs").innerHTML = Object.keys(DO_GROUPS).map((g) => `<button type="button" class="${g === doGroup ? "on" : ""}" data-group="${esc(g)}">${esc(g)}</button>`).join("");
+  $("do-btns").innerHTML = DO_GROUPS[doGroup].map(([l, a]) => `<button type="button" data-act="${esc(a)}">${esc(l)}</button>`).join("");
+}
+function tgHtml(src) {          // Telegram-style HTML from the bot, keeping only safe tags
+  const doc = new DOMParser().parseFromString(`<div>${src}</div>`, "text/html"), out = document.createElement("div");
+  const walk = (from, to, code) => from.childNodes.forEach((n) => {
+    if (n.nodeType === 3) {
+      if (code) return to.appendChild(document.createTextNode(n.textContent));
+      n.textContent.split(/(\/[a-z]{2,16})(?![\w\/])/).forEach((part, i) => {
+        if (i % 2) { const a = document.createElement("a"); a.href = "#"; a.className = "cmd"; a.dataset.act = part; a.textContent = part; to.appendChild(a); }
+        else if (part) to.appendChild(document.createTextNode(part));
+      });
+      return;
+    }
+    if (n.nodeType !== 1) return;
+    const t = n.tagName.toLowerCase();
+    if (["b", "strong", "i", "em", "u", "s", "code", "pre", "blockquote"].includes(t)) { const e = document.createElement(t); walk(n, e, code || t === "code" || t === "pre"); to.appendChild(e); }
+    else if (t === "a" && /^(https?:\/\/|\/)/.test(n.getAttribute("href") || "")) { const e = document.createElement("a"); e.href = n.getAttribute("href"); e.target = "_blank"; e.rel = "noopener"; walk(n, e, true); to.appendChild(e); }
+    else walk(n, to, code);
+  });
+  walk(doc.body.firstChild, out);
+  return out.innerHTML;
+}
+function showReplies(asked, replies) {
+  const box = document.createElement("div");
+  box.innerHTML = (replies.length ? replies : [{ text: "Done." }]).map((r, i) => `<div class="reply">${i === 0 ? `<div class="asked">You: ${esc(asked)}</div>` : ""}${tgHtml(r.text || "")}`
+    + (r.image ? `<img src="${r.image}" alt="chart">` : "")
+    + (r.link ? `<div class="reply-btns"><a class="btn" href="${esc(r.link)}" download>${esc(r.link_text || "Open")}</a></div>` : "")
+    + ((r.buttons || []).flat().length ? `<div class="reply-btns">${(r.buttons || []).flat().map(([l, d]) => `<button type="button" data-act="${esc(d.startsWith("why:") ? "/why " + d.slice(4) : d)}">${esc(l)}</button>`).join("")}</div>` : "")
+    + `</div>`).join("");
+  const out = $("do-out");
+  out.prepend(...box.children);
+  while (out.children.length > 12) out.lastChild.remove();
+  out.firstChild.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+async function doRun(text, label) {
+  if (!text) return;
+  const wait = document.createElement("div"); wait.className = "reply muted"; wait.textContent = "⏳ " + (label || text) + "…";
+  $("do-out").prepend(wait);
+  let res;
+  try { res = await api("/api/do", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text }) }); }
+  catch (e) { res = { replies: [{ text: "⚠️ Couldn't reach the server. Try again in a minute." }] }; }
+  wait.remove();
+  showReplies(label || text, res.replies || []);
+}
+function doAct(a, label) {
+  if (a === "file") return $("do-file").click();
+  if (a.startsWith("fill:")) { const i = $("do-text"); i.value = a.slice(5); i.focus(); i.select(); return; }
+  if (a.startsWith("/")) doRun(a, label);
+}
+document.addEventListener("click", (e) => {
+  const g = e.target.closest("[data-group]"); if (g) { doGroup = g.dataset.group; drawDo(); return; }
+  const b = e.target.closest("#do-card [data-act]"); if (b) { e.preventDefault(); doAct(b.dataset.act, b.textContent.trim()); return; }
+  const c = e.target.closest(".reply code"); if (c) { const i = $("do-text"); i.value = c.textContent.trim(); i.focus(); }
+});
+document.addEventListener("submit", (e) => {
+  if (e.target.id !== "do-form") return;
+  e.preventDefault(); const t = $("do-text").value.trim(); if (t) { $("do-text").value = ""; doRun(t); }
+});
+document.addEventListener("change", async (e) => {
+  if (e.target.id !== "do-file" || !e.target.files[0]) return;
+  const f = e.target.files[0]; e.target.value = "";
+  const wait = document.createElement("div"); wait.className = "reply muted"; wait.textContent = "⏳ Reading " + f.name + "…";
+  $("do-out").prepend(wait);
+  let res; try { res = await api(`/api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: await f.arrayBuffer() }); }
+  catch { res = { replies: [{ text: "⚠️ Couldn't upload that file." }] }; }
+  wait.remove(); showReplies("Import " + f.name, res.replies || []);
+});
+drawDo();
+
 async function loadVsNifty() {
   try { const v = await api("/api/vsnifty"); if (v && v.you != null) { const d = v.you - v.nifty;
     $("s-vs").textContent = (d >= 0 ? "+" : "") + d.toFixed(1) + "%"; $("s-vs").className = "value num " + (d >= 0 ? "up" : "down");
@@ -860,6 +982,7 @@ function startDemo() {
         doctor: { score: 62, flags: ["31% of your money is in INFY (safer: under 20%)", "No Nifty index fund"], actions: ["Trim INFY to about 15–20% of your money", "Add a Nifty 50 index fund or ETF (like NIFTYBEES) as a steady base"] },
         picks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, sector: "Banks", why: ["high return on equity (17%)", "strong year (+21%)"], held: false },
                 { symbol: "BHARTIARTL.NS", label: "BHARTIARTL", price: Q["BHARTIARTL.NS"].price, sector: "Telecom", why: ["profit growing 30%", "steady price"], held: false }] };
+    if (u.pathname === "/api/do" || u.pathname === "/api/upload") return { replies: [{ text: "<b>Demo mode</b>\nOn your real dashboard this runs the same feature as the bot and shows the answer here.", buttons: [[["📊 Portfolio", "/portfolio"]]] }] };
     if (u.pathname === "/api/vsnifty") return { you: 16.2, nifty: 13.1, since: "2024-05-01" };
     if (u.pathname === "/api/build") { const amt = +u.searchParams.get("amount"); return { ready: true, split: [0.55, 0.35, 0.10], index: { amount: amt * 0.55, units: Math.floor(amt * 0.55 / 280), price: 280 },
         stock_amount: amt * 0.35, trade_amount: amt * 0.1, sip: null, stocks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", qty: Math.floor(amt * 0.035 / Q["ICICIBANK.NS"].price), price: Q["ICICIBANK.NS"].price, cost: amt * 0.035, sector: "Banks" }] }; }

@@ -97,6 +97,9 @@ async def main():
     from app import ml
     ml.attach(store)
     app = create_app(engine, store)
+    from app.bot import Bot
+    bot = Bot(config.TELEGRAM_BOT_TOKEN or "0:none", engine, store)
+    app.state.bot = bot             # the dashboard runs the same features as the bot
     server = uvicorn.Server(uvicorn.Config(app, host=config.WEB_HOST, port=config.WEB_PORT,
                                            log_level="warning"))
     tasks = [asyncio.create_task(engine.run()), asyncio.create_task(server.serve())]
@@ -105,8 +108,7 @@ async def main():
         log.error("The saved Telegram token doesn't look right. Run set-token.bat to enter it again. "
                   "The website is still starting.")
     if token_ok:
-        from app.bot import Bot
-        tasks.append(asyncio.create_task(Bot(config.TELEGRAM_BOT_TOKEN, engine, store).run()))
+        tasks.append(asyncio.create_task(bot.run()))
     elif not config.TELEGRAM_BOT_TOKEN:
         log.info("No Telegram bot token yet, so only the website is running (run set-token.bat to add one)")
     log.info("Prices: %s, refreshing every %ss", source_name, config.POLL_INTERVAL)

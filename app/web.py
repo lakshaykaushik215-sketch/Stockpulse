@@ -173,6 +173,29 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                                        else f" Break-even after charges: ₹{chk['breakeven']:,.0f}.")).strip()
         return out
 
+    def _bot():
+        b = getattr(app.state, "bot", None)
+        if not b:
+            raise HTTPException(503, "Not ready yet")
+        uid = store.uid
+        return b, (int(uid) if uid.lstrip("-").isdigit() else uid)
+
+    @app.post("/api/do")
+    async def api_do(body: dict):
+        text = str(body.get("text") or "").strip()[:500]
+        if not text:
+            raise HTTPException(400, "Type something")
+        b, uid = _bot()
+        return {"replies": await b.run_for_web(uid, text)}
+
+    @app.post("/api/upload")
+    async def api_upload(request: Request, name: str, mode: str = ""):
+        data = await request.body()
+        if len(data) > 5_000_000:
+            raise HTTPException(413, "That file is too big")
+        b, uid = _bot()
+        return {"replies": await b.run_for_web(uid, mode, upload=(name, data))}
+
     @app.get("/api/scorecard")
     async def api_scorecard():
         from . import tracker

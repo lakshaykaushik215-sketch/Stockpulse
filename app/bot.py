@@ -1,5 +1,7 @@
 """Telegram bot (plain Bot API over HTTPS, long polling: no webhook or public server needed)."""
 import asyncio
+import base64
+import contextvars
 import html
 import json
 import logging
@@ -127,6 +129,17 @@ Your portfolio is private: other people using this bot can't see it."""
 
 MENU_ROWS = [["📊 Portfolio", "🩺 Check-up"], ["🌱 Long-term picks", "🏗 Build portfolio"],
              ["💡 Advice", "🆚 vs Nifty"], ["🔍 Find stock", "➕ Add stock"], ["🎯 Short trades", "⚙️ More"]]
+# When the dashboard runs a command, replies go into this list instead of Telegram.
+CAPTURE: contextvars.ContextVar = contextvars.ContextVar("capture", default=None)
+WEB_BLOCKED = {"/connect", "/link", "/broker", "/linkangel", "/login", "/disconnect", "/unlinkangel",
+               "/invite", "/removeuser", "/users", "/web", "/dashboard", "/live", "/stop"}
+
+
+def _captured(chat_id):
+    cap = CAPTURE.get()
+    return cap if cap is not None and str(chat_id) == str(cap[0]) else None
+
+
 MENU_ACTIONS = {"📊 Portfolio": "/portfolio", "💡 Advice": "/advice", "📈 Market": "/market", "📰 News": "/news",
                 "🔍 Find stock": "ask:find", "➕ Add stock": "ask:add", "📅 Events": "/events",
                 "📉 Growth": "/growth", "🔔 Alerts": "/alerts", "⚙️ More": "/more",
@@ -184,6 +197,12 @@ class Bot:
 
     # ---------- Telegram plumbing ----------
     async def call(self, method: str, **params):
+        cap = _captured(params.get("chat_id"))
+        if cap is not None:
+            if method in ("sendMessage", "editMessageText") and params.get("text"):
+                kb = (params.get("reply_markup") or {}).get("inline_keyboard") or []
+                cap[1].append({"text": params["text"], "buttons": [[(b["text"], b.get("callback_data", "")) for b in row] for row in kb]})
+            return {"message_id": 0, "chat": {"id": params.get("chat_id")}}
         try:
             r = await self.client.post(f"{self.api}/{method}", json=params)
             data = r.json()
@@ -334,6 +353,33 @@ class Bot:
             asyncio.create_task(self._as(chat_id, self.handle_document(chat_id, doc, text)))
         else:
             asyncio.create_task(self._as(chat_id, self.handle(chat_id, text, msg.get("message_id"))))
+
+    async def run_for_web(self, uid: int, text: str = "", upload: tuple | None = None) -> list[dict]:
+        """Run what the person typed or tapped on the dashboard, and return the replies
+        instead of sending them to Telegram."""
+        out: list[dict] = []
+        token = CAPTURE.set((uid, out))
+        try:
+            self.store.use(uid)
+            first = (text.split() or [""])[0].lower().split("@")[0]
+            st = self.convo.get(uid)
+            if first in WEB_BLOCKED:
+                out.append({"text": "🔒 For safety, linking a broker, sharing access and live prices stay in the Telegram bot."})
+            elif st and st.get("step") != "ask" and not text.startswith("/"):
+                out.append({"text": "You have a broker link half done in Telegram. Finish it there, or tap Cancel.",
+                            "buttons": [[("✖️ Cancel", "/cancel")]]})
+            elif upload:
+                await asyncio.wait_for(self.import_bytes(uid, upload[1], upload[0], text), 120)
+            else:
+                await asyncio.wait_for(self.handle(uid, text), 120)
+        except asyncio.TimeoutError:
+            out.append({"text": "⏳ That's taking long. Try again in a minute."})
+        except Exception:  # noqa: BLE001
+            log.exception("dashboard command failed")
+            out.append({"text": "⚠️ Sorry, something went wrong with that. Please try again in a minute."})
+        finally:
+            CAPTURE.reset(token)
+        return out
 
     async def _as(self, chat_id, coro):
         """Run a handler as this user (their own portfolio and settings). If it fails, say so
@@ -768,11 +814,20 @@ class Bot:
             return await self.send(chat_id, "Couldn't download that file from Telegram, please try again.")
         try:
             r = await self.client.get(f"{self.api.replace('/bot', '/file/bot')}/{f['file_path']}")
+        except Exception:  # noqa: BLE001
+            return await self.send(chat_id, "Couldn't download that file from Telegram, please try again.")
+        await self.import_bytes(chat_id, r.content, name, caption)
+
+    async def import_bytes(self, chat_id, content: bytes, name: str, caption: str = ""):
+        """Import a holdings or statement file (from Telegram or the dashboard)."""
+        if not name.lower().endswith((".csv", ".xlsx", ".xlsm", ".txt")):
+            return await self.send(chat_id, "Please send the holdings file as CSV or Excel (.xlsx).")
+        try:
             from . import statement
-            st = statement.parse(r.content, name)
+            st = statement.parse(content, name)
             if statement.kind_of(st) != "empty":
                 return await self._import_statement(chat_id, st, add_only="add" in (caption or "").lower().split())
-            rows, bad, report = parse_file_report(r.content, name)
+            rows, bad, report = parse_file_report(content, name)
         except Exception as e:  # noqa: BLE001
             log.exception("import file failed")
             self.store.data["last_import"] = {"ts": time.time(), "report": {"file": name, "error": str(e)[:200]}}
@@ -1603,6 +1658,10 @@ class Bot:
 
     # ---------- growth chart ----------
     async def send_photo(self, chat_id, png: bytes, caption: str):
+        cap = _captured(chat_id)
+        if cap is not None:
+            cap[1].append({"text": caption, "image": "data:image/png;base64," + base64.b64encode(png).decode()})
+            return {"message_id": 0}
         files = {"photo": ("growth.png", png, "image/png")}
         data = {"chat_id": str(chat_id), "caption": caption[:1000], "parse_mode": "HTML"}
         try:
@@ -2483,6 +2542,11 @@ class Bot:
             await self.engine.get(sym)
         body = self.export_xlsx()
         name = f"stockpulse-{datetime.now(IST):%Y-%m-%d}.xlsx"
+        cap = _captured(chat_id)
+        if cap is not None:
+            cap[1].append({"text": "📥 Your StockPulse data in Excel: holdings, buy lots, sells, stop losses, advice log and practice trades.",
+                           "link": "/api/export.xlsx", "link_text": "Download Excel"})
+            return
         files = {"document": (name, body, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")}
         data = {"chat_id": str(chat_id), "caption": "📥 Your StockPulse data: holdings, buy lots, sells, stop losses, "
                                                     "advice log and practice trades. Keep it as your own backup."}

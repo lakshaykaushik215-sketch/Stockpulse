@@ -113,6 +113,19 @@ def parse(text: str) -> tuple[str, list[str]] | None:
     """Plain message -> (command, args), or None if it isn't clearly asking for something."""
     t = _clean(text)
     nums = _numbers(t)
+    if "practice" not in t:
+        if re.search(r"\b(alert|notify|remind|bata)", t) and nums and \
+                re.search(r"\b(above|below|over|under|upar|niche|neeche|crosses|cross|falls|drops|rises|goes)\b", t):
+            stock = stock_words(t, ("alert", "notify", "remind", "bata", "above", "below", "over", "under", "upar", "niche",
+                                    "neeche", "crosses", "cross", "falls", "drops", "rises", "goes", "when", "if", "me", "jab",
+                                    "jaye", "jaaye", "jata", "jaata", "hai", "to", "toh", "hits", "reaches", "price"))
+            if stock:
+                way = "below" if re.search(r"\b(below|under|niche|neeche|falls|drops)\b", t) else "above"
+                return "/alert", [stock, way, nums[0]]
+        if re.match(r"\s*(sold|sell|becha|bech diya)\b", t) and len(nums) >= 2:
+            stock = stock_words(t, ("sold", "sell", "becha", "bech diya", "at", "shares", "share"))
+            if stock:
+                return "/sell", [stock] + nums[:2]
     for words, cmd, needs in RULES:
         hit = [w for w in words if (" " + w.strip() + " ") in t or (len(w) > 5 and w in t)]
         if not hit:
