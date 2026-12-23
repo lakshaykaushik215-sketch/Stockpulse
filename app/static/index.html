@@ -48,7 +48,10 @@
 
   main { max-width: 1320px; margin: 0 auto; padding: 18px 20px 40px; display: grid; gap: 16px;
          grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr); }
-  .stats { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; }
+  .stats { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; }
+  .section-title { font-size: 13px; text-transform: uppercase; letter-spacing: .5px; color: var(--muted); margin: 4px 2px -6px; }
+  .build-form { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0 10px; }
+  .build-form input, .build-form select { flex: 1 1 120px; min-width: 0; }
   .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px; min-width: 0; }
   .stat .label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: .4px; }
   .stat .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
@@ -176,22 +179,36 @@
     <div class="card stat"><div class="label">Current value</div><div class="value num" id="s-current">—</div><div class="sub muted num" id="s-invested">Invested —</div></div>
     <div class="card stat"><div class="label">Today's P&amp;L</div><div class="value num" id="s-day">—</div><div class="sub num" id="s-day-pct"></div></div>
     <div class="card stat"><div class="label">Total P&amp;L</div><div class="value num" id="s-pnl">—</div><div class="sub num" id="s-pnl-pct"></div></div>
-    <div class="card stat"><div class="label">NIFTY 50</div><div class="value num" id="s-nifty">—</div><div class="sub num" id="s-nifty-chg"></div></div>
+    <div class="card stat"><div class="label">🩺 Check-up</div><div class="value num" id="s-doc">—</div><div class="sub muted" id="s-doc-sub">long-term health</div></div>
+    <div class="card stat"><div class="label">🆚 You vs Nifty</div><div class="value num" id="s-vs">—</div><div class="sub muted num" id="s-vs-sub">yearly return</div></div>
   </section>
 
   <nav class="quick">
-    <a href="#holdings-card">💡 Advice</a>
-    <a href="#lt-card">🌱 Long-term</a>
-    <a href="#buynow-card">🎯 Buy now?</a>
-    <a href="#picks-card">🌅 Today's picks</a>
-    <a href="#plans-card">🛑 Stop loss</a>
-    <a href="#score-card">📊 Scorecard</a>
-    <a href="#score-card">🎮 Practice</a>
+    <a href="#lt-card">🩺 Check-up</a>
+    <a href="#lt-card">🌱 Long-term picks</a>
+    <a href="#build-card">🏗 Build portfolio</a>
+    <a href="#holdings-card">💡 My stocks</a>
     <a href="#journey-card">📈 My journey</a>
+    <a href="#plans-card">🛑 Stop loss</a>
+    <a href="#short-trades">🎯 Short trades</a>
     <a href="/api/export.xlsx" id="dl-excel">📥 Download Excel</a>
   </nav>
 
   <div style="display:grid; gap:16px; min-width:0">
+    <section class="card" id="lt-card">
+      <h2>🌱 My long-term portfolio <small>check-up and best picks</small></h2>
+      <div id="lt"><div class="empty">Loading…</div></div>
+    </section>
+    <section class="card" id="build-card">
+      <h2>🏗 Build a portfolio <small>index fund + quality stocks</small></h2>
+      <form class="build-form" id="build-form">
+        <input name="amount" type="number" min="5000" step="1000" placeholder="Money to invest (₹)" required>
+        <select name="risk"><option value="safe">🛡 Safe</option><option value="balanced" selected>⚖️ Balanced</option><option value="aggressive">🚀 Aggressive</option></select>
+        <input name="sip" type="number" min="0" step="500" placeholder="Monthly SIP (optional)">
+        <button class="btn">Make my plan</button>
+      </form>
+      <div id="build"><div class="muted">Safe: 70% index fund · Balanced: 55% · Aggressive: 40%. The rest goes into 8–12 top-ranked stocks and a small trading part.</div></div>
+    </section>
     <section class="card" id="holdings-card">
       <h2>My holdings <small id="h-count"></small></h2>
       <div class="fine" style="margin:-6px 0 8px">Tap a stock to see what to do with it.</div>
@@ -259,10 +276,7 @@
     <section class="card detail" id="detail">
       <div class="empty">Pick a stock from your holdings, watchlist, the ticker or search.</div>
     </section>
-    <section class="card" id="lt-card">
-      <h2>🌱 Long-term portfolio <small>check-up and picks</small></h2>
-      <div id="lt"><div class="empty">Loading…</div></div>
-    </section>
+    <div class="section-title" id="short-trades">🎯 Short trades · the small part (about 10% of your money)</div>
     <section class="card" id="buynow-card">
       <h2>🎯 Buy now? <small>only when the signals agree</small></h2>
       <div id="buynow"><div class="empty">Loading…</div></div>
@@ -338,7 +352,7 @@ function render(s) {
   $("s-pnl").textContent = sgn(p.pnl); $("s-pnl").className = "value num " + cls(p.pnl);
   $("s-pnl-pct").textContent = sgn(p.pnl_pct) + "%"; $("s-pnl-pct").className = "sub num " + cls(p.pnl_pct);
   const n = q["^NSEI"];
-  if (n) { $("s-nifty").textContent = fmt(n.price); $("s-nifty-chg").textContent = sgn(n.change) + " (" + sgn(n.change_pct) + "%)"; $("s-nifty-chg").className = "sub num " + cls(n.change); }
+  if (n && $("s-nifty")) { $("s-nifty").textContent = fmt(n.price); $("s-nifty-chg").textContent = sgn(n.change) + " (" + sgn(n.change_pct) + "%)"; $("s-nifty-chg").className = "sub num " + cls(n.change); }
 
   // holdings
   $("h-count").textContent = p.rows.length ? p.rows.length + " stocks" : "";
@@ -534,6 +548,7 @@ function adviceHtml(sym) {
     todo = { BUY: "Looks like a good time to buy.", HOLD: "Wait. Not a clear buy right now.", SELL: "Avoid buying now." }[a.verdict];
   }
   const facts = [];
+  if (a.longterm) facts.push(`🌱 Long term: <b>${esc(a.longterm.word)}</b> (rank ${a.longterm.rank} of ${a.longterm.of})${a.longterm.why.length ? ": " + a.longterm.why.slice(0, 2).map(esc).join(", ") : ""}`);
   if (o.week) facts.push(`📅 Next week: ${r(o.week[0])} to ${r(o.week[1])}`);
   if (a.target) facts.push(`🎯 Target: ${r(a.target)} (${pct(a.target, price) >= 0 ? "+" : ""}${pct(a.target, price).toFixed(0)}%)`);
   if (a.stop) facts.push(`🛑 Stop loss: ${r(a.stop)} (${pct(a.stop, price).toFixed(0)}%)`);
@@ -584,6 +599,28 @@ async function loadPicks() {
     + `<div class="fine">Checked ${p.checked} stocks. Tap one for its full advice.</div>`
     : `<div class="empty">No stock passed every 5-day check today. Waiting is fine on days like this.</div>`;
 }
+async function loadVsNifty() {
+  try { const v = await api("/api/vsnifty"); if (v && v.you != null) { const d = v.you - v.nifty;
+    $("s-vs").textContent = (d >= 0 ? "+" : "") + d.toFixed(1) + "%"; $("s-vs").className = "value num " + (d >= 0 ? "up" : "down");
+    $("s-vs-sub").textContent = `you ${v.you >= 0 ? "+" : ""}${v.you}% · Nifty ${v.nifty >= 0 ? "+" : ""}${v.nifty}% a year`; }
+    else $("s-vs-sub").textContent = "needs buy dates"; } catch {}
+}
+document.addEventListener("submit", async (e) => {
+  if (e.target.id !== "build-form") return;
+  e.preventDefault();
+  const f = new FormData(e.target), r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: 0 });
+  $("build").innerHTML = `<div class="muted">Making your plan…</div>`;
+  let b; try { b = await api(`/api/build?amount=${+f.get("amount")}&risk=${f.get("risk")}&sip=${+f.get("sip") || 0}`); } catch { $("build").innerHTML = `<div class="empty">Couldn't make the plan right now.</div>`; return; }
+  if (!b.ready) { $("build").innerHTML = `<div class="empty">The stock ranking isn't ready yet. Try again in a minute.</div>`; return; }
+  const [iw, sw, tw] = b.split;
+  $("build").innerHTML = `<div class="todo">1. Nifty 50 index fund: ${r(b.index.amount)} (${Math.round(iw * 100)}%)</div>
+    <div class="muted">${b.index.units ? `${b.index.units} units of NIFTYBEES at about ${r(b.index.price)}` : "NIFTYBEES or any Nifty 50 index fund"}</div>
+    <div class="todo" style="margin-top:8px">2. Quality stocks: ${r(b.stock_amount)} (${Math.round(sw * 100)}%)</div>
+    <ul class="facts">${b.stocks.map((x) => `<li class="pick" data-sym="${esc(x.symbol)}"><b>${esc(x.label)}</b> ${x.qty} × ${r(x.price)} = ${r(x.cost)} <span class="muted">· ${esc(x.sector)}${x.held ? " · you own it" : ""}</span></li>`).join("")}</ul>
+    <div class="todo" style="margin-top:8px">3. Trading money: ${r(b.trade_amount)} (${Math.round(tw * 100)}%)</div>
+    ${b.sip ? `<div class="muted">Monthly SIP: ${r(b.sip.index)} into the index fund, ${r(b.sip.stocks)} into your smallest stock.</div>` : ""}
+    <div class="fine">Buy over 2–3 months, hold a year or more (12.5% tax instead of 20%). Ideas, not guarantees.</div>`;
+});
 async function loadLongTerm(run) {
   const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
   let d;
@@ -592,6 +629,8 @@ async function loadLongTerm(run) {
   let h = "";
   if (d.doctor) {
     const c = d.doctor.score >= 75 ? "up" : d.doctor.score >= 50 ? "" : "down";
+    $("s-doc").textContent = d.doctor.score + "/100"; $("s-doc").className = "value num " + c;
+    $("s-doc-sub").textContent = d.doctor.flags.length ? d.doctor.flags.length + " things to watch" : "looks healthy";
     h += `<div class="todo ${c}">🩺 Check-up: ${d.doctor.score}/100</div>`
       + (d.doctor.flags.length ? `<ul class="facts">${d.doctor.flags.slice(0, 5).map((f) => `<li>⚠️ ${esc(f)}</li>`).join("")}</ul>` : `<div class="muted">Nicely spread out, no weak stocks found.</div>`)
       + (d.doctor.actions.length ? `<div style="font-size:13px;margin-top:6px"><b>What to do</b></div><ul class="facts">${d.doctor.actions.slice(0, 5).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : "");
@@ -821,6 +860,9 @@ function startDemo() {
         doctor: { score: 62, flags: ["31% of your money is in INFY (safer: under 20%)", "No Nifty index fund"], actions: ["Trim INFY to about 15–20% of your money", "Add a Nifty 50 index fund or ETF (like NIFTYBEES) as a steady base"] },
         picks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, sector: "Banks", why: ["high return on equity (17%)", "strong year (+21%)"], held: false },
                 { symbol: "BHARTIARTL.NS", label: "BHARTIARTL", price: Q["BHARTIARTL.NS"].price, sector: "Telecom", why: ["profit growing 30%", "steady price"], held: false }] };
+    if (u.pathname === "/api/vsnifty") return { you: 16.2, nifty: 13.1, since: "2024-05-01" };
+    if (u.pathname === "/api/build") { const amt = +u.searchParams.get("amount"); return { ready: true, split: [0.55, 0.35, 0.10], index: { amount: amt * 0.55, units: Math.floor(amt * 0.55 / 280), price: 280 },
+        stock_amount: amt * 0.35, trade_amount: amt * 0.1, sip: null, stocks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", qty: Math.floor(amt * 0.035 / Q["ICICIBANK.NS"].price), price: Q["ICICIBANK.NS"].price, cost: amt * 0.035, sector: "Banks" }] }; }
     if (u.pathname === "/api/backtest") return { report: { chosen: "market", variants: { market: { trades: 640, win: 0.52, avg: 0.0041 } } } };
     if (u.pathname === "/api/picks") return { ready: true, day: "demo", checked: 62, buys: [
         { symbol: "ICICIBANK.NS", label: "ICICIBANK", price: Q["ICICIBANK.NS"].price, r5: 0.037, up_days: 4, stop: Q["ICICIBANK.NS"].price * 0.965, lo: Q["ICICIBANK.NS"].price * 0.97, hi: Q["ICICIBANK.NS"].price * 1.035, ai: 0.56, trend: "up", support: Q["ICICIBANK.NS"].price * 0.95 },
@@ -836,12 +878,12 @@ function startDemo() {
   } };
   const b = $("banner"); b.style.display = "block";
   b.innerHTML = "<b>Demo preview:</b> these are simulated prices and holdings. Run the StockPulse app on your computer to see your real portfolio with live NSE/BSE prices.";
-  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(); loadScore(); select("RELIANCE.NS");
+  tick(); setInterval(tick, 1000); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(); loadVsNifty(); loadScore(); select("RELIANCE.NS");
 }
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(1); loadVsNifty(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
 </script>
 </body>
 </html>

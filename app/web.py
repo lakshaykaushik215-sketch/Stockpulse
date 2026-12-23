@@ -153,6 +153,8 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         from .analysis import suggested_levels
         out["stop"], out["target"] = suggested_levels(a, q.price)
         out["held"] = sym in store.holdings
+        from . import longterm
+        out["longterm"] = longterm.view(sym)
         if sym in store.holdings:
             from . import charges
             pool_ = getattr(engine, "brokers", None)
@@ -262,6 +264,30 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "backtest": longterm.backtest_report(), "ranked": len(rk),
                 "doctor": {"score": d["score"], "flags": d["flags"], "actions": [a["text"] for a in d["actions"]],
                            "index_weight": d["index_weight"]} if d and d["score"] is not None else None}
+
+    @app.get("/api/build")
+    async def api_build(amount: float, risk: str = "balanced", sip: float = 0):
+        from . import longterm
+        rk = longterm.ranks() or await longterm.ensure(engine.source)
+        if not rk:
+            return {"ready": False}
+        prices = {}
+        for s in [longterm.INDEX_ETF] + [r["symbol"] for r in longterm.select(rk, 12)]:
+            q = await engine.get(s)
+            if q and q.price:
+                prices[s] = q.price
+        b = longterm.build_plan(amount, risk, rk, prices, set(store.holdings), sip)
+        for r in b["stocks"]:
+            r["label"] = display_symbol(r["symbol"])
+        return {"ready": True, **b}
+
+    @app.get("/api/vsnifty")
+    async def api_vsnifty():
+        from . import journey, longterm, pool
+        j = journey.build(store, engine.quotes)
+        nd = await pool.daily(engine.source, "^NSEI")
+        r = longterm.vs_nifty(j.get("flows") or [], j.get("flows_today"), j["totals"]["value_now"], nd)
+        return r or {"you": None}
 
     @app.get("/api/backtest")
     async def api_backtest():

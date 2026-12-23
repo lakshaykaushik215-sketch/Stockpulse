@@ -420,3 +420,18 @@ def vs_nifty(flows: list, today, value_now: float, nifty_days) -> dict | None:
         return None
     return {"you": mine, "nifty": theirs, "value": value_now, "nifty_value": round(n_value, 2),
             "since": min(d for d, _ in flows).isoformat(), "beat": mine > theirs}
+
+
+def view(sym: str) -> dict | None:
+    """Where one stock stands in the long-term ranking, in plain words (None if it isn't ranked)."""
+    rk = _state["ranks"]
+    if not rk:
+        return None
+    r = next((x for x in rk if x["symbol"] == sym), None)
+    if not r:
+        return None
+    word = ("in a long fall: not one to hold for years right now" if r["falling"] else
+            "a strong long-term stock" if r["pct"] >= 0.8 else "good for the long term" if r["pct"] >= 0.5 else
+            "average for the long term" if r["pct"] >= 0.3 else "weak for the long term")
+    return {"rank": r["rank"], "of": len(rk), "pct": r["pct"], "why": r["why"], "falling": r["falling"],
+            "word": word, "sector": r["sector"]}

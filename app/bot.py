@@ -125,15 +125,15 @@ You also get automatic alerts when a holding moves sharply, when a price alert h
 Your portfolio is private: other people using this bot can't see it."""
 
 
-MENU_ROWS = [["📊 Portfolio", "💡 Advice"], ["🌱 Long-term picks", "🩺 Check-up"],
-             ["🎯 Buy now?", "🌅 Today's picks"], ["🔍 Find stock", "➕ Add stock"],
-             ["💸 Sell now?", "🛑 Stop loss"], ["🏗 Build portfolio", "⚙️ More"]]
+MENU_ROWS = [["📊 Portfolio", "🩺 Check-up"], ["🌱 Long-term picks", "🏗 Build portfolio"],
+             ["💡 Advice", "🆚 vs Nifty"], ["🔍 Find stock", "➕ Add stock"], ["🎯 Short trades", "⚙️ More"]]
 MENU_ACTIONS = {"📊 Portfolio": "/portfolio", "💡 Advice": "/advice", "📈 Market": "/market", "📰 News": "/news",
                 "🔍 Find stock": "ask:find", "➕ Add stock": "ask:add", "📅 Events": "/events",
                 "📉 Growth": "/growth", "🔔 Alerts": "/alerts", "⚙️ More": "/more",
                 "👁 Watchlist": "/watchlist", "💸 Sell now?": "/sellnow", "🛑 Stop loss": "/plans",
                 "🌅 Today's picks": "/picks", "🎯 Buy now?": "/buynow",
-                "🌱 Long-term picks": "/longterm", "🩺 Check-up": "/doctor", "🏗 Build portfolio": "/build"}
+                "🌱 Long-term picks": "/longterm", "🩺 Check-up": "/doctor", "🏗 Build portfolio": "/build",
+                "🆚 vs Nifty": "/vsnifty", "🎯 Short trades": "/short"}
 ASK_PROMPTS = {
     "find": ("🔍 Type a stock name or symbol, like <code>Reliance</code> or <code>TCS</code>", "/p "),
     "add": ("➕ Send the stock, quantity and buy price, like <code>INFY 10 1500</code>.\n"
@@ -279,7 +279,8 @@ class Bot:
                 ("menu", "Show the buttons"), ("portfolio", "My stocks and profit"),
                 ("advice", "Buy, hold or sell?"), ("p", "Price of a stock: /p RELIANCE"),
                 ("sellnow", "Real profit if I sell now"), ("plans", "Stop loss and targets"),
-                ("longterm", "Long-term picks"), ("doctor", "Portfolio check-up"), ("build", "Build a portfolio plan"),
+                ("doctor", "Portfolio check-up"), ("longterm", "Long-term picks"), ("build", "Build a portfolio plan"),
+                ("vsnifty", "Am I beating the Nifty?"), ("short", "Short trades (small part)"),
                 ("buynow", "Should I buy now? Trade plan"), ("practice", "Practice with pretend money"),
                 ("picks", "Today's buy ideas"), ("type", "Examples of what you can just type"), ("more", "Everything else"), ("help", "All commands")]])
         asyncio.create_task(self.watchers())
@@ -404,7 +405,7 @@ class Bot:
                 "/setlevel": self.c_setlevel, "/clearlevel": self.c_clearlevel, "/rearm": self.c_rearm, "/askbuy": self.c_askbuy, "/asksell": self.c_asksell,
                 "/sellnow": self.c_sellnow, "/takehome": self.c_sellnow, "/mybroker": self.c_mybroker,
                 "/taxsaver": self.c_taxsaver, "/brokermenu": self.c_brokermenu, "/lastimport": self.c_lastimport, "/journey": self.c_journey, "/picks": self.c_picks, "/buynow": self.c_buynow, "/longterm": self.c_longterm, "/lt": self.c_longterm, "/doctor": self.c_doctor,
-                "/checkup": self.c_doctor, "/build": self.c_build, "/vsnifty": self.c_vsnifty, "/rebalance": self.c_rebalance, "/backtest": self.c_backtest, "/capital": self.c_capital,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
+                "/checkup": self.c_doctor, "/build": self.c_build, "/vsnifty": self.c_vsnifty, "/rebalance": self.c_rebalance, "/short": self.c_short, "/backtest": self.c_backtest, "/capital": self.c_capital,  "/adviceupdates": self.c_adviceupdates, "/scorecard": self.c_scorecard, "/practice": self.c_practice, "/export": self.c_export, "/crashalert": self.c_crashalert, "/newstime": self.c_newstime, "/report": self.c_journey,
                 "/clearhistory": self.c_clearhistory, "/settings": self.c_settings, "/sectors": self.c_sectors, "/sip": self.c_sip,
                 "/events": self.c_events, "/growth": self.c_growth, "/chart": self.c_growth,
                 "/mf": self.c_mf, "/funds": self.c_mf,
@@ -855,6 +856,11 @@ class Bot:
             lines.append(f"You own {h['qty']:g} at {rupees(h['avg'])} ("
                          + (f"up {gain}%" if gain > 0 else f"down {abs(gain)}%" if gain < 0 else "flat") + ")")
         lines += ["", f"👉 <b>{html.escape(todo, quote=False)}</b>", ""]
+        from . import longterm
+        lv = longterm.view(a["symbol"])
+        if lv:
+            lines.append(f"🌱 Long term: <b>{lv['word']}</b> (rank {lv['rank']} of {lv['of']})"
+                         + (f": {', '.join(lv['why'][:2])}" if lv["why"] else ""))
         if o.get("week"):
             lines.append(f"📅 Next week: {rupees(o['week'][0])} to {rupees(o['week'][1])}"
                          + ((" (AI team expects a bigger move than usual)" if o["ai_range"] > 1.1 else
@@ -3268,8 +3274,17 @@ class Bot:
         await self.send(chat_id, self.TYPE_HINT, buttons=[[("🎯 Buy now?", "/buynow"), ("💡 Advice", "/advice")],
                                                           [("🎮 Practice", "/practice"), ("❓ All commands", "/help")]])
 
+    async def c_short(self, chat_id, args):
+        await self.send(chat_id, "<b>🎯 Short trades</b> (the small part: at most about 10% of your money)\n"
+                                 "Trades of about 2 weeks, each with a stop loss and a target. Best tried in practice mode "
+                                 "first, until the scorecard shows they make money after charges.",
+                        buttons=[[("🎯 Buy now?", "/buynow"), ("🌅 Today's picks", "/picks")],
+                                 [("🎮 Practice mode", "/practice"), ("📊 Scorecard", "/scorecard")],
+                                 [("🧪 Backtest", "/backtest"), ("💼 Trading money", "/capital")]])
+
     async def c_more(self, chat_id, args):
-        rows = [[("📊 Scorecard", "/scorecard"), ("🎮 Practice mode", "/practice")],
+        rows = [[("💸 If I sell now", "/sellnow"), ("🛑 Stop loss & targets", "/plans")],
+                [("📊 Scorecard", "/scorecard"), ("🎮 Practice mode", "/practice")],
                 [("📈 Market", "/market"), ("📈 My journey", "/journey")],
                 [("🧪 Backtest (2 years)", "/backtest"), ("💼 My trading money", "/capital")],
                 [("🆚 Am I beating the Nifty?", "/vsnifty"), ("🏗 Build portfolio", "/build")],
@@ -3435,9 +3450,20 @@ class Bot:
             if not self.store.holdings:
                 text = "<b>Your portfolio</b>"
             text += "\n" + mft
+        from . import longterm
+        if self.store.holdings and longterm.ranks():
+            try:
+                d = await self.doctor_report()
+                if d["score"] is not None:
+                    face = "🟢" if d["score"] >= 75 else "🟠" if d["score"] >= 50 else "🔴"
+                    text += (f"\n\n🩺 <b>Long-term check-up: {face} {d['score']}/100</b>"
+                             + (f" · {len([a for a in d['actions'] if a['do'] != 'keep'])} things to improve" if d["actions"] else ""))
+            except Exception:  # noqa: BLE001
+                log.exception("portfolio check-up line")
         await self.send(chat_id, text,
                         buttons=(self.advice_list_buttons(list(self.store.holdings), cols=3, limit=12)
-                                 + [[("🔄 Refresh", "/portfolio"), ("💡 Advice on all", "/advice")],
+                                 + [[("🩺 Check-up", "/doctor"), ("🆚 vs Nifty", "/vsnifty")],
+                                    [("🔄 Refresh", "/portfolio"), ("💡 Advice on all", "/advice")],
                                     [("💸 If I sell now", "/sellnow"), ("🛑 Stop losses", "/plans")],
                                     [("📈 My journey", "/journey"), ("📊 Scorecard", "/scorecard")]])
                         if self.store.holdings else None)
