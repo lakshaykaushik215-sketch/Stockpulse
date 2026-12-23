@@ -739,30 +739,36 @@ document.addEventListener("submit", async (e) => {
     <div class="muted">${b.index.units ? `${b.index.units} units of NIFTYBEES at about ${r(b.index.price)}` : "NIFTYBEES or any Nifty 50 index fund"}</div>
     <div class="todo" style="margin-top:8px">2. Quality stocks: ${r(b.stock_amount)} (${Math.round(sw * 100)}%)</div>
     <ul class="facts">${b.stocks.map((x) => `<li class="pick" data-sym="${esc(x.symbol)}"><b>${esc(x.label)}</b> ${x.qty} × ${r(x.price)} = ${r(x.cost)} <span class="muted">· ${esc(x.sector)}${x.held ? " · you own it" : ""}</span></li>`).join("")}</ul>
+    ${b.low && b.low.stocks.length ? `<div style="margin-top:6px"><b>Low-price stocks (small risky part): ${r(b.low.amount)}</b></div><ul class="facts">${b.low.stocks.map((x) => `<li class="pick" data-sym="${esc(x.symbol)}"><b>${esc(x.label)}</b> ${x.qty} × ${r(x.price)} = ${r(x.cost)} <span class="muted">· ${esc(x.sector)}</span></li>`).join("")}</ul>` : ""}
     <div class="todo" style="margin-top:8px">3. Trading money: ${r(b.trade_amount)} (${Math.round(tw * 100)}%)</div>
     ${b.sip ? `<div class="muted">Monthly SIP: ${r(b.sip.index)} into the index fund, ${r(b.sip.stocks)} into your smallest stock.</div>` : ""}
-    <div class="fine">Buy over 2–3 months, hold a year or more (12.5% tax instead of 20%). Ideas, not guarantees.</div>`;
+    <div class="fine">Simple plan: buy a third now, a third next month, a third the month after. Hold a year or more (12.5% tax instead of 20%). Ideas, not guarantees.</div>`;
 });
 async function loadLongTerm(run) {
   const r = (x) => "₹" + Number(x).toLocaleString("en-IN", { maximumFractionDigits: x >= 100 ? 0 : 1 });
   let d;
   try { d = await api("/api/longterm" + (run ? "?run=1" : "")); } catch { $("lt").innerHTML = `<div class="empty">Couldn't load.</div>`; return; }
-  if (!d.ready) { $("lt").innerHTML = `<div class="muted">Ranks about 135 big stocks on profits, fair price and steady strength, and checks your portfolio.</div><div class="abtns"><button class="btn" id="lt-run">🌱 Check now</button></div>`; return; }
+  if (!d.ready) { $("lt").innerHTML = `<div class="muted">Ranks about 170 stocks (including low-price ones) on profits, fair price and steady strength, and checks your portfolio.</div><div class="abtns"><button class="btn" id="lt-run">🌱 Check now</button></div>`; return; }
   let h = "";
   if (d.doctor) {
     const c = d.doctor.score >= 75 ? "up" : d.doctor.score >= 50 ? "" : "down";
     $("s-doc").textContent = d.doctor.score + "/100"; $("s-doc").className = "value num " + c;
     $("s-doc-sub").textContent = d.doctor.flags.length ? d.doctor.flags.length + " things to watch" : "looks healthy";
+    const plan = d.doctor.plan || [];
     h += `<div class="todo ${c}">🩺 Check-up: ${d.doctor.score}/100</div>`
-      + (d.doctor.flags.length ? `<ul class="facts">${d.doctor.flags.slice(0, 5).map((f) => `<li>⚠️ ${esc(f)}</li>`).join("")}</ul>` : `<div class="muted">Nicely spread out, no weak stocks found.</div>`)
-      + (d.doctor.actions.length ? `<div style="font-size:13px;margin-top:6px"><b>What to do</b></div><ul class="facts">${d.doctor.actions.slice(0, 5).map((a) => `<li>${esc(a)}</li>`).join("")}</ul>` : "");
+      + (plan.length ? `<div style="font-size:14px;margin-top:6px"><b>✅ Your simple plan</b></div><ol class="facts" style="padding-left:20px">${plan.map((a) => `<li>${esc(a)}</li>`).join("")}</ol>` : "")
+      + `<div class="muted" style="font-size:12.5px">📅 Every month: add money on the same day, check here once, and don't sell in a panic on a bad day.</div>`
+      + (d.doctor.flags.length ? `<details style="margin-top:6px"><summary class="muted" style="cursor:pointer">Why? Show details</summary><ul class="facts">${d.doctor.flags.map((f) => `<li>⚠️ ${esc(f)}</li>`).join("")}</ul></details>` : `<div class="muted">Nicely spread out, no weak stocks found.</div>`);
   }
   h += `<div style="font-size:13px;margin-top:10px"><b>Top long-term picks</b> <span class="muted">(of ${d.ranked})</span></div>`
     + d.picks.map((p) => `<div class="pick" data-sym="${esc(p.symbol)}"><div><b>${esc(p.label)}</b> ${r(p.price)} <span class="muted">· ${esc(p.sector)}</span>${p.held ? " <small>(you own it)</small>" : ""}</div>
       ${p.why.length ? `<div class="muted" style="font-size:12.5px">${p.why.map(esc).join(", ")}</div>` : ""}</div>`).join("");
+  if (d.low && d.low.length) h += `<div style="font-size:13px;margin-top:10px"><b>💰 Low-price stocks</b> <span class="muted">(under ₹${d.low_price}, passed a safety check · riskier, keep under 10% of your money)</span></div>`
+    + d.low.map((p) => `<div class="pick" data-sym="${esc(p.symbol)}"><div><b>${esc(p.label)}</b> ${r(p.price)} <span class="muted">· ${esc(p.sector)}</span>${p.held ? " <small>(you own it)</small>" : ""}</div>
+      ${p.why.length ? `<div class="muted" style="font-size:12.5px">${p.why.map(esc).join(", ")}</div>` : ""}</div>`).join("");
   const bt = d.backtest;
   if (bt) h += `<div class="fine">🧪 Price part tested on ${bt.years} years: ${(bt.cagr * 100).toFixed(1)}% a year vs Nifty ${(bt.nifty_cagr * 100).toFixed(1)}%.</div>`;
-  h += `<div class="fine">Plan for your money in Telegram: /build 500000 balanced. Ideas, not guarantees.</div>`;
+  h += `<div class="fine">Make a plan for your money in 🏗 Build a portfolio below. Ideas, not guarantees.</div>`;
   $("lt").innerHTML = h;
 }
 document.addEventListener("click", (e) => { if (e.target && e.target.id === "lt-run") loadLongTerm(1); });

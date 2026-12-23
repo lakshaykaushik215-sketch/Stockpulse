@@ -33,6 +33,14 @@ IDFCFIRSTB FEDERALBNK AUBANK TATAPOWER ADANIGREEN ADANIPOWER JSWENERGY GAIL IOC 
 JINDALSTEL AMBUJACEM SHREECEM INDIGO IRCTC BHEL CUMMINSIND SOLARINDS MARICO DABUR COLPAL BRITANNIA
 UNITDSPL INDHOTEL PAGEIND MOTHERSON ASHOKLEY TIINDIA SRF PIIND LODHA GODREJPROP NAUKRI POLICYBZR CDSL
 MAZDOCK BHARATFORG CGPOWER ABBOTINDIA ALKEM AUROPHARMA LICI SBICARD TORNTPOWER NHPC""".split()
+# Low-price stocks (often called penny stocks): busy, well-known NSE names that usually trade
+# under ₹100-150. Only the ones that pass a safety check (making a profit, not deep in debt,
+# decent company numbers, not in a long fall) are ever suggested, and only as a small part.
+PENNY = """IDEA YESBANK SUZLON IOB UCOBANK CENTRALBK BANKINDIA MAHABANK SJVN IRFC NBCC IRB GMRAIRPORT HFCL
+SAIL TRIDENT RTNPOWER JPPOWER RPOWER TTML NLCINDIA IREDA HUDCO ZEEL SOUTHBANK NETWORK18 ALOKINDS
+PCJEWELLER IRCON NATIONALUM MMTC HCC EASEMYTRIP ONGC BHEL""".split()
+LOW_PRICE = 100              # "low-price" = share price at or under ₹100
+LOW_SHARE = {"safe": 0.0, "balanced": 0.05, "aggressive": 0.10}   # most money in low-price stocks
 INDEX_ETF = "NIFTYBEES.NS"
 WEIGHTS = {"quality": 0.35, "value": 0.20, "strength": 0.30, "calm": 0.15}
 SECTOR_CAP = 3
@@ -45,7 +53,7 @@ _lock = asyncio.Lock()
 
 def universe() -> list[str]:
     from . import picks
-    return list(dict.fromkeys(picks.UNIVERSE + [s + ".NS" for s in EXTRA]))
+    return list(dict.fromkeys(picks.UNIVERSE + [s + ".NS" for s in EXTRA + PENNY]))
 
 
 def _today():
@@ -113,9 +121,12 @@ def score_all(data: dict) -> list[dict]:
             why.append(f"strong year ({px['mom'] * 100:+.0f}%)")
         if calm[s] >= 0.7:
             why.append("steady price")
+        low = px["price"] <= LOW_PRICE
+        profitable = (fd.get("pe") or 0) > 0 or (fd.get("roe") or 0) > 0 or (fd.get("margin") or 0) > 0
+        low_ok = bool(low and not px["falling"] and profitable and q >= 0.4 and debt[s] >= 0.2)
         out.append({"symbol": s, "score": round(total, 3), "parts": {k: round(v, 2) for k, v in parts.items()},
                     "sector": data[s].get("sector") or "Other", "price": px["price"], "falling": px["falling"],
-                    "why": why[:3], "pe": fd.get("pe")})
+                    "why": why[:3], "pe": fd.get("pe"), "low": low, "low_ok": low_ok})
     out.sort(key=lambda r: -r["score"])
     for i, r in enumerate(out):
         r["rank"] = i + 1
@@ -125,11 +136,12 @@ def score_all(data: dict) -> list[dict]:
 
 def select(ranks: list[dict], n: int, exclude: set = frozenset(), cap: int = SECTOR_CAP,
            start_sectors: dict | None = None) -> list[dict]:
-    """Top n, skipping falling stocks, at most `cap` per sector."""
+    """Top n, skipping falling stocks and low-price stocks that fail the safety check,
+    at most `cap` per sector."""
     per = dict(start_sectors or {})
     out = []
     for r in ranks:
-        if r["symbol"] in exclude or r["falling"]:
+        if r["symbol"] in exclude or r["falling"] or (r.get("low") and not r.get("low_ok")):
             continue
         if per.get(r["sector"], 0) >= cap:
             continue
@@ -138,6 +150,11 @@ def select(ranks: list[dict], n: int, exclude: set = frozenset(), cap: int = SEC
         if len(out) >= n:
             break
     return out
+
+
+def low_picks(ranks: list[dict], n: int = 6, exclude: set = frozenset()) -> list[dict]:
+    """Best low-price stocks (under ₹100) that pass the safety check, at most 2 per sector."""
+    return select([r for r in ranks if r.get("low_ok")], n, exclude=exclude, cap=2)
 
 
 # ---------------------------------------------------------------- backtest of the price part
@@ -338,13 +355,28 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
         score -= 6
         why = "in a long fall" if r["falling"] else f"ranks {r['rank']} of {n_ranked} on quality, price and strength"
         flags.append(f"{r['symbol'].rsplit('.', 1)[0]} looks weak ({why})")
+    lows = [r for r in stocks if (rmap.get(r["symbol"]) or {}).get("low") or r["price"] <= LOW_PRICE]
+    low_w = sum(r["weight"] for r in lows)
+    if low_w > 0.10:
+        score -= 8
+        flags.append(f"{low_w * 100:.0f}% of your money is in low-price stocks (safer: under 10%)")
+    for r in lows:
+        info = rmap.get(r["symbol"])
+        if info and not info.get("low_ok") and r not in weak:
+            score -= 4
+            flags.append(f"{r['symbol'].rsplit('.', 1)[0]} is a risky low-price stock (weak company numbers or a long fall)")
+            weak.append(r)
     held_secs: dict[str, int] = {}
     for r in stocks:
         held_secs[r["sector"]] = held_secs.get(r["sector"], 0) + 1
     if rk:
+        used: set = set()
         for r in sorted(weak, key=lambda r: r["pct"] if r["pct"] is not None else 0)[:4]:
             alt = next((x for x in rk if x["sector"] == r["sector"] and x["symbol"] not in holdings and not x["falling"]
+                        and x["symbol"] not in used and not (x.get("low") and not x.get("low_ok"))
                         and x["pct"] >= 0.7), None)
+            if alt:
+                used.add(alt["symbol"])
             text = f"Review {r['symbol'].rsplit('.', 1)[0]}"
             if alt:
                 text += f": a stronger {r['sector']} stock is {alt['symbol'].rsplit('.', 1)[0]} (rank {alt['rank']})"
@@ -368,8 +400,49 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
     if good:
         actions.append({"do": "keep", "symbols": [r["symbol"] for r in good],
                         "text": "Keep: " + ", ".join(r["symbol"].rsplit(".", 1)[0] for r in good[:6]) + " (rank well)"})
-    return {"score": max(0, min(100, score)), "rows": rows, "flags": flags, "actions": actions, "sectors": secs,
+    plan = simple_plan(stocks, weak, index_w, actions, n_ranked)
+    if low_w > 0.10:
+        msg = "Don't put more money into low-price stocks: keep them under 10% of your portfolio."
+        plan = [msg] if plan[0].startswith("Nothing") else (plan[:1] + [msg] + plan[1:])[:4]
+    return {"score": max(0, min(100, score)), "rows": rows, "flags": flags, "actions": actions, "sectors": secs, "plan": plan,
             "index_weight": index_w, "stocks": len(stocks), "total": total}
+
+
+def _name(s: str) -> str:
+    return s.rsplit(".", 1)[0]
+
+
+def _join(names: list[str]) -> str:
+    return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
+
+
+def simple_plan(stocks: list[dict], weak: list[dict], index_w: float, actions: list[dict], n_ranked: int) -> list[str]:
+    """At most 4 short steps in plain words, most important first. No selling needed for most of it:
+    new money goes where it's needed, which also avoids tax."""
+    steps = []
+    if index_w < 0.3:
+        steps.append("Put your next money into a Nifty 50 index fund (NIFTYBEES) until it's about half of your portfolio.")
+    heavy = [r for r in sorted(stocks, key=lambda r: -r["weight"]) if r["weight"] > MAX_STOCK]
+    if heavy:
+        t = f"Stop buying more {_join([_name(r['symbol']) for r in heavy[:3]])}: too much of your money is already there."
+        taxed = next((r for r in heavy if r.get("tax")), None)
+        if taxed:
+            t += (f" If you want to sell some, wait until {datetime.strptime(taxed['tax']['on'], '%Y-%m-%d').strftime('%d %b %Y')}"
+                  f" to save about ₹{taxed['tax']['saved']:,.0f} tax.")
+        steps.append(t)
+    swaps = [a for a in actions if a["do"] == "review" and a.get("alt")]
+    if swaps:
+        pairs = [f"{_name(a['symbol'])} → {_name(a['alt'])}" for a in swaps[:2]]
+        steps.append(f"Slowly swap weak stocks for stronger ones in the same field: {', '.join(pairs)}. "
+                     "Sell the weak one when it's in profit, or now if it's at a loss (the loss cuts your tax).")
+    elif weak:
+        steps.append(f"Keep an eye on {_join([_name(r['symbol']) for r in weak[:3]])}: they look weak. Don't add more money to them.")
+    adds = next((a for a in actions if a["do"] == "add" and a.get("symbols")), None)
+    if adds:
+        steps.append(f"Add new stocks a little each month: {_join([_name(x) for x in adds['symbols']])}.")
+    if not steps:
+        steps.append("Nothing to change. Keep holding, and add money every month.")
+    return steps[:4]
 
 
 # ---------------------------------------------------------------- portfolio builder
@@ -378,6 +451,15 @@ def build_plan(capital: float, risk: str, rk: list[dict], prices: dict, held: se
     idx_w, stock_w, trade_w, n = PROFILES.get(risk, PROFILES["balanced"])
     picks = select(rk or [], n)
     idx_amt, stock_amt, trade_amt = capital * idx_w, capital * stock_w, capital * trade_w
+    low = [r for r in low_picks(rk or [], 3, exclude={p["symbol"] for p in picks})] if LOW_SHARE.get(risk) else []
+    low_amt = capital * LOW_SHARE.get(risk, 0) if low else 0.0
+    stock_amt -= low_amt
+    low_rows = []
+    for p in low:
+        price = prices.get(p["symbol"]) or p["price"]
+        q = int(low_amt / len(low) // price) if price else 0
+        low_rows.append({"symbol": p["symbol"], "sector": p["sector"], "price": price, "qty": q, "cost": q * price,
+                         "why": p["why"], "rank": p["rank"], "held": p["symbol"] in held})
     etf = prices.get(INDEX_ETF)
     idx_units = int(idx_amt // etf) if etf else None
     per = stock_amt / max(1, len(picks))
@@ -391,7 +473,8 @@ def build_plan(capital: float, risk: str, rk: list[dict], prices: dict, held: se
     if monthly:
         sip = {"index": round(monthly * idx_w / (idx_w + stock_w)), "stocks": round(monthly * stock_w / (idx_w + stock_w))}
     return {"risk": risk, "capital": capital, "index": {"symbol": INDEX_ETF, "amount": idx_amt, "units": idx_units, "price": etf},
-            "stocks": rows, "stock_amount": stock_amt, "trade_amount": trade_amt, "split": (idx_w, stock_w, trade_w),
+            "stocks": rows, "stock_amount": stock_amt, "trade_amount": trade_amt, "split": (idx_w, round(stock_amt / capital, 3) if capital else stock_w, trade_w),
+            "low": {"amount": low_amt, "stocks": low_rows},
             "sip": sip}
 
 

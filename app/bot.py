@@ -99,7 +99,7 @@ HELP = """<b>StockPulse</b> — live Indian market tracker
 /scorecard — was the advice right? Each piece of advice is checked a week later (also sent every Sunday at 10 AM)
 /practice — try the morning picks with pretend money first (₹1,00,000, nothing real is traded)
 /buynow — "Buy now?": a trade only when the signals agree, with entry, stop loss and target (reward at least 2× the risk), or "no trade today"
-/longterm — 🌱 long-term picks: the best ~12 of about 135 big stocks on profits, fair price and steady strength (ranked daily)
+/longterm — 🌱 long-term picks: the best ~12 of about 170 stocks (with low-price ones) on profits, fair price and steady strength (ranked daily)
 /doctor — 🩺 portfolio check-up: too much in one stock or sector, weak stocks, what to trim, keep or add (tax-smart)
 /build 500000 balanced — 🏗 a full portfolio plan for your money: index fund + quality stocks + trading money, with share counts (safe / balanced / aggressive; add a monthly SIP amount at the end)
 /vsnifty — are you beating the Nifty? Your yearly return vs the same money in the Nifty on the same days
@@ -2245,7 +2245,7 @@ class Bot:
     async def _lt_ranks(self, chat_id=None):
         from . import longterm
         if not longterm.ranks() and chat_id is not None:
-            await self.send(chat_id, "🌱 Ranking about 135 big stocks on profits, price and strength… about a minute the first time today.")
+            await self.send(chat_id, "🌱 Ranking about 170 stocks on profits, price and strength… about a minute the first time today.")
         return await longterm.ensure(self.engine.source, self._universe_extra())
 
     async def c_longterm(self, chat_id, args):
@@ -2256,12 +2256,20 @@ class Bot:
         held = set(self.store.holdings)
         top = longterm.select(rk, 12)
         lines = ["<b>🌱 Long-term picks</b> (to hold for a year or more)",
-                 f"<i>About {len(rk)} big NSE stocks ranked on strong profits (35%), fair price (20%), steady strength "
+                 f"<i>About {len(rk)} NSE stocks ranked on strong profits (35%), fair price (20%), steady strength "
                  "over 12 months (30%) and calm price (15%). Stocks in a long fall are left out; at most 3 per sector.</i>", ""]
         for i, r in enumerate(top, 1):
             lines.append(f"{i}. <b>{display_symbol(r['symbol'])}</b> {rupees(r['price'])} · {r['sector']}"
                          + (" · ✅ you own it" if r["symbol"] in held else "")
                          + (f"\n    {', '.join(r['why'])}" if r["why"] else ""))
+        low = longterm.low_picks(rk, 5)
+        if low:
+            lines.append(f"\n<b>💰 Low-price stocks (under ₹{longterm.LOW_PRICE})</b>: same ranking, plus a safety check "
+                         "(making a profit, not deep in debt, not in a long fall). Riskier: keep them under 10% of your money.")
+            for r in low:
+                lines.append(f"• <b>{display_symbol(r['symbol'])}</b> {rupees(r['price'])} · {r['sector']}"
+                             + (" · ✅ you own it" if r["symbol"] in held else "")
+                             + (f"\n    {', '.join(r['why'])}" if r["why"] else ""))
         bt = longterm.backtest_report()
         if bt:
             lines.append(f"\n🧪 <b>Tested on {bt['years']} years</b> (price part only: strength + calm, top 15, monthly): "
@@ -2302,6 +2310,13 @@ class Bot:
                  f"{d['stocks']} stocks · {rupees(d['total'])} · index fund {d['index_weight'] * 100:.0f}%"]
         top_secs = sorted(d["sectors"].items(), key=lambda x: -x[1])[:4]
         lines.append("Sectors: " + ", ".join(f"{k} {v * 100:.0f}%" for k, v in top_secs))
+        if not (args and args[0].lower().startswith("detail")):
+            lines.append("\n<b>✅ Your simple plan</b>")
+            lines += [f"{i}. {html.escape(t, quote=False)}" for i, t in enumerate(d["plan"], 1)]
+            lines.append("\n📅 <b>Every month:</b> add money on the same day, check here once, and don't sell in a panic on a bad day.")
+            btns = [[("📋 Why? Show details", "/doctor details")],
+                    [("🌱 Long-term picks", "/longterm"), ("🏗 Build plan", "/build")]]
+            return await self.send(chat_id, "\n".join(lines), buttons=btns)
         if d["flags"]:
             lines.append("\n<b>What to watch</b>")
             lines += [f"⚠️ {f}" for f in d["flags"][:8]]
@@ -2342,7 +2357,7 @@ class Bot:
         if not rk:
             return await self.send(chat_id, "Couldn't rank the stocks right now. Try again in a while.")
         prices = {}
-        for s in [longterm.INDEX_ETF] + [r["symbol"] for r in longterm.select(rk, 12)]:
+        for s in [longterm.INDEX_ETF] + [r["symbol"] for r in longterm.select(rk, 12) + longterm.low_picks(rk, 6)]:
             q = await self.engine.get(s)
             if q and q.price:
                 prices[s] = q.price
@@ -2357,6 +2372,11 @@ class Bot:
         for r in b["stocks"]:
             lines.append(f"   • <b>{display_symbol(r['symbol'])}</b>: {r['qty']} shares × {rupees(r['price'])} = {rupees(r['cost'])}"
                          f" · {r['sector']}" + (" (you own it)" if r["held"] else ""))
+        if b["low"]["stocks"]:
+            lines.append(f"   <b>Low-price stocks (under ₹{longterm.LOW_PRICE}): {rupees(b['low']['amount'])}</b>, a small risky part")
+            for r in b["low"]["stocks"]:
+                lines.append(f"   • <b>{display_symbol(r['symbol'])}</b>: {r['qty']} shares × {rupees(r['price'])} = {rupees(r['cost'])}"
+                             f" · {r['sector']}" + (" (you own it)" if r["held"] else ""))
         lines += ["", f"<b>3. Trading money: {rupees(b['trade_amount'])} ({tw * 100:.0f}%)</b>",
                   "   Only for 🎯 Buy now? trades, with a stop loss on every trade (saved as your trading money, so "
                   "Buy now? sizes trades from it; change with /capital)."]
@@ -3521,7 +3541,7 @@ class Bot:
                 if d["score"] is not None:
                     face = "🟢" if d["score"] >= 75 else "🟠" if d["score"] >= 50 else "🔴"
                     text += (f"\n\n🩺 <b>Long-term check-up: {face} {d['score']}/100</b>"
-                             + (f" · {len([a for a in d['actions'] if a['do'] != 'keep'])} things to improve" if d["actions"] else ""))
+                             + (f"\n👉 Next step: {html.escape(d['plan'][0], quote=False)}" if d.get("plan") else ""))
             except Exception:  # noqa: BLE001
                 log.exception("portfolio check-up line")
         await self.send(chat_id, text,

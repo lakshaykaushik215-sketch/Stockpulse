@@ -285,7 +285,9 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                                           "sector": r["sector"], "why": r["why"], "rank": r["rank"],
                                           "held": r["symbol"] in hold} for r in top],
                 "backtest": longterm.backtest_report(), "ranked": len(rk),
-                "doctor": {"score": d["score"], "flags": d["flags"], "actions": [a["text"] for a in d["actions"]],
+                "low": [{"symbol": r["symbol"], "label": display_symbol(r["symbol"]), "price": r["price"], "sector": r["sector"],
+                         "why": r["why"], "held": r["symbol"] in hold} for r in longterm.low_picks(rk, 5)], "low_price": longterm.LOW_PRICE,
+                "doctor": {"score": d["score"], "flags": d["flags"], "actions": [a["text"] for a in d["actions"]], "plan": d["plan"],
                            "index_weight": d["index_weight"]} if d and d["score"] is not None else None}
 
     @app.get("/api/build")
@@ -295,12 +297,12 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         if not rk:
             return {"ready": False}
         prices = {}
-        for s in [longterm.INDEX_ETF] + [r["symbol"] for r in longterm.select(rk, 12)]:
+        for s in [longterm.INDEX_ETF] + [r["symbol"] for r in longterm.select(rk, 12) + longterm.low_picks(rk, 6)]:
             q = await engine.get(s)
             if q and q.price:
                 prices[s] = q.price
         b = longterm.build_plan(amount, risk, rk, prices, set(store.holdings), sip)
-        for r in b["stocks"]:
+        for r in b["stocks"] + b["low"]["stocks"]:
             r["label"] = display_symbol(r["symbol"])
         return {"ready": True, **b}
 
