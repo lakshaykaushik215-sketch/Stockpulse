@@ -2314,7 +2314,7 @@ class Bot:
         rk = await self._lt_ranks(chat_id)
         if not rk:
             return await self.send(chat_id, "Couldn't rank the stocks right now (no price data). Try again in a while.")
-        held = set(self.store.holdings)
+        held = longterm.twins(self.store.holdings)
         top = longterm.select(rk, 12)
         lines = ["<b>🌱 Long-term picks</b> (to hold for a year or more)",
                  f"<i>About {len(rk)} NSE stocks ranked on strong profits (35%), fair price (20%), steady strength "

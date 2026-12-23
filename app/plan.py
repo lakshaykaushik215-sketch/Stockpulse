@@ -21,6 +21,10 @@ def monthly_todo(amount: float, risk: str, values: dict, prices: dict, plan_stoc
     """Where this month's money should go: fill the biggest gaps against the target mix.
     values: {sym: current value}. Up to 3 buys, at least ₹1,000 each."""
     idx_w, stock_w, _trade_w, n = longterm.PROFILES.get(risk, longterm.PROFILES["balanced"])
+    merged: dict = {}
+    for s_, v in values.items():                 # a BSE share counts with its NSE twin
+        merged[longterm.twin(s_)] = merged.get(longterm.twin(s_), 0.0) + v
+    values = merged
     idx_share = idx_w / (idx_w + stock_w)                  # trading money is left out of monthly buys
     stocks = [s for s in plan_stocks if s != longterm.INDEX_ETF]
     if not stocks and rk:

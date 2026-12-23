@@ -368,10 +368,10 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         top = longterm.select(rk, 12)
         return {"ready": True, "picks": [{"symbol": r["symbol"], "label": display_symbol(r["symbol"]), "price": r["price"],
                                           "sector": r["sector"], "why": r["why"], "rank": r["rank"],
-                                          "held": r["symbol"] in hold} for r in top],
+                                          "held": r["symbol"] in longterm.twins(hold)} for r in top],
                 "backtest": longterm.backtest_report(), "ranked": len(rk), "track": await _track(),
                 "low": [{"symbol": r["symbol"], "label": display_symbol(r["symbol"]), "price": r["price"], "sector": r["sector"],
-                         "why": r["why"], "held": r["symbol"] in hold} for r in longterm.low_picks(rk, 5)], "low_price": longterm.LOW_PRICE,
+                         "why": r["why"], "held": r["symbol"] in longterm.twins(hold)} for r in longterm.low_picks(rk, 5)], "low_price": longterm.LOW_PRICE,
                 "doctor": {"score": d["score"], "flags": d["flags"], "actions": [a["text"] for a in d["actions"]], "plan": d["plan"],
                            "index_weight": d["index_weight"]} if d and d["score"] is not None else None}
 

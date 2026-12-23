@@ -51,6 +51,18 @@ _state: dict = {"day": None, "ranks": None, "bt": None}
 _lock = asyncio.Lock()
 
 
+def twin(sym: str) -> str:
+    """A BSE share (INFY.BO) is the same company as its NSE share (INFY.NS): rank them as one.
+    BSE number codes (500209.BO) have no NSE name, so they stay as they are."""
+    if sym.endswith(".BO") and not sym[:-3].isdigit():
+        return sym[:-3] + ".NS"
+    return sym
+
+
+def twins(syms) -> set:
+    return {twin(s) for s in syms} | set(syms)
+
+
 def universe() -> list[str]:
     from . import picks
     return list(dict.fromkeys(picks.UNIVERSE + [s + ".NS" for s in EXTRA + PENNY]))
@@ -234,7 +246,7 @@ async def ensure(source, extra: list[str] = ()) -> list[dict] | None:
         if _state["day"] == _today() and _state["ranks"]:
             return _state["ranks"]
         from . import pool, sectors
-        syms = list(dict.fromkeys(universe() + [s for s in extra if s.endswith((".NS", ".BO"))]))
+        syms = list(dict.fromkeys(universe() + [twin(s) for s in extra if s.endswith((".NS", ".BO"))]))
         sem = asyncio.Semaphore(3)
         data, series = {}, {}
 
@@ -310,18 +322,20 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
     if not rows or total <= 0:
         return {"score": None, "rows": [], "flags": [], "actions": []}
     rmap = {r["symbol"]: r for r in (rk or [])}
+    owned = twins(holdings)
     n_ranked = len(rk or [])
     secs: dict[str, float] = {}
     for r in rows:
         r["weight"] = r["value"] / total
         r["sector"] = sector_of.get(r["symbol"], "Other")
         secs[r["sector"]] = secs.get(r["sector"], 0) + r["weight"]
-        info = rmap.get(r["symbol"])
+        info = rmap.get(r["symbol"]) or rmap.get(twin(r["symbol"]))
         r["rank"] = info["rank"] if info else None
         r["pct"] = info["pct"] if info else None
         r["falling"] = info["falling"] if info else False
         r["tax"] = tax_wait(lots.get(r["symbol"], []), r["price"], today)
-    is_index = {INDEX_ETF, "NIFTYBEES.BO", "SETFNIF50.NS", "UTINIFTETF.NS", "ICICINIFTY.NS", "JUNIORBEES.NS"}
+    is_index = {INDEX_ETF, "NIFTYBEES.BO", "SETFNIF50.NS", "SETFNIF50.BO", "UTINIFTETF.NS", "ICICINIFTY.NS",
+                "JUNIORBEES.NS", "NIFTYBEES", "590103.BO"}
     index_w = sum(r["weight"] for r in rows if r["symbol"] in is_index)
     stocks = [r for r in rows if r["symbol"] not in is_index]
     flags, actions = [], []
@@ -355,13 +369,13 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
         score -= 6
         why = "in a long fall" if r["falling"] else f"ranks {r['rank']} of {n_ranked} on quality, price and strength"
         flags.append(f"{r['symbol'].rsplit('.', 1)[0]} looks weak ({why})")
-    lows = [r for r in stocks if (rmap.get(r["symbol"]) or {}).get("low") or r["price"] <= LOW_PRICE]
+    lows = [r for r in stocks if (rmap.get(r["symbol"]) or rmap.get(twin(r["symbol"])) or {}).get("low") or r["price"] <= LOW_PRICE]
     low_w = sum(r["weight"] for r in lows)
     if low_w > 0.10:
         score -= 8
         flags.append(f"{low_w * 100:.0f}% of your money is in low-price stocks (safer: under 10%)")
     for r in lows:
-        info = rmap.get(r["symbol"])
+        info = rmap.get(r["symbol"]) or rmap.get(twin(r["symbol"]))
         if info and not info.get("low_ok") and r not in weak:
             score -= 4
             flags.append(f"{r['symbol'].rsplit('.', 1)[0]} is a risky low-price stock (weak company numbers or a long fall)")
@@ -372,7 +386,7 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
     if rk:
         used: set = set()
         for r in sorted(weak, key=lambda r: r["pct"] if r["pct"] is not None else 0)[:4]:
-            alt = next((x for x in rk if x["sector"] == r["sector"] and x["symbol"] not in holdings and not x["falling"]
+            alt = next((x for x in rk if x["sector"] == r["sector"] and x["symbol"] not in owned and not x["falling"]
                         and x["symbol"] not in used and not (x.get("low") and not x.get("low_ok"))
                         and x["pct"] >= 0.7), None)
             if alt:
@@ -391,7 +405,7 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
         actions.append({"do": "add", "symbol": INDEX_ETF,
                         "text": "Add a Nifty 50 index fund or ETF (like NIFTYBEES) as a steady base: aim for 40–60% of your money over time"})
     if rk:
-        adds = select(rk, 3, exclude=set(holdings), start_sectors=held_secs)
+        adds = select(rk, 3, exclude=owned, start_sectors=held_secs)
         if adds and (len(stocks) < 12 or weak):
             actions.append({"do": "add", "symbols": [a["symbol"] for a in adds],
                             "text": "Good stocks to add, in sectors you're light on: "
@@ -459,7 +473,7 @@ def build_plan(capital: float, risk: str, rk: list[dict], prices: dict, held: se
         price = prices.get(p["symbol"]) or p["price"]
         q = int(low_amt / len(low) // price) if price else 0
         low_rows.append({"symbol": p["symbol"], "sector": p["sector"], "price": price, "qty": q, "cost": q * price,
-                         "why": p["why"], "rank": p["rank"], "held": p["symbol"] in held})
+                         "why": p["why"], "rank": p["rank"], "held": p["symbol"] in twins(held)})
     etf = prices.get(INDEX_ETF)
     idx_units = int(idx_amt // etf) if etf else None
     per = stock_amt / max(1, len(picks))
@@ -468,7 +482,7 @@ def build_plan(capital: float, risk: str, rk: list[dict], prices: dict, held: se
         price = prices.get(p["symbol"]) or p["price"]
         q = int(per // price) if price else 0
         rows.append({"symbol": p["symbol"], "sector": p["sector"], "price": price, "qty": q, "cost": q * price,
-                     "why": p["why"], "rank": p["rank"], "held": p["symbol"] in held})
+                     "why": p["why"], "rank": p["rank"], "held": p["symbol"] in twins(held)})
     sip = None
     if monthly:
         sip = {"index": round(monthly * idx_w / (idx_w + stock_w)), "stocks": round(monthly * stock_w / (idx_w + stock_w))}
@@ -510,7 +524,7 @@ def view(sym: str) -> dict | None:
     rk = _state["ranks"]
     if not rk:
         return None
-    r = next((x for x in rk if x["symbol"] == sym), None)
+    r = next((x for x in rk if x["symbol"] == sym), None) or next((x for x in rk if x["symbol"] == twin(sym)), None)
     if not r:
         return None
     word = ("in a long fall: not one to hold for years right now" if r["falling"] else
