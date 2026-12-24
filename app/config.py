@@ -75,6 +75,26 @@ PROCESS_START = time.time()
 BOT_HEARTBEAT = {"t": None, "started": None}
 
 
+def limit_malloc_arenas():
+    """Fewer memory pools for background threads: less wasted memory on a 512 MB server."""
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").mallopt(-8, 2)        # M_ARENA_MAX = 2
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def trim_memory():
+    """Give memory that Python has freed back to the server (it otherwise keeps it after a busy job)."""
+    import gc
+    gc.collect()
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def memory_mb() -> float | None:
     try:
         with open("/proc/self/status") as f:

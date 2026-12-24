@@ -86,6 +86,7 @@ async def keep_awake():
 
 
 async def main():
+    config.limit_malloc_arenas()
     source_name = "mock" if "--demo" in sys.argv else config.DATA_SOURCE
     store = Store()
     brokers = None

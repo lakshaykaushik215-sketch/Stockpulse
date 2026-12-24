@@ -2010,21 +2010,25 @@ class Bot:
                 await pool.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
             except Exception:  # noqa: BLE001
                 log.exception("team AI training")
+            config.trim_memory()
             from . import signals, trees
             try:
                 await trees.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
             except Exception:  # noqa: BLE001
                 log.exception("tree model training")
+            config.trim_memory()
             from . import backtest
             try:
                 await backtest.ensure(self.engine.source, list(dict.fromkeys(picks.UNIVERSE + self._universe_extra())))
             except Exception:  # noqa: BLE001
                 log.exception("backtest")
+            config.trim_memory()
             from . import longterm
             try:
                 await longterm.ensure(self.engine.source, self._universe_extra())
             except Exception:  # noqa: BLE001
                 log.exception("long-term ranks")
+            config.trim_memory()
             try:
                 await asyncio.wait_for(signals.delivery_history(), 300)
             except Exception:  # noqa: BLE001
@@ -3487,6 +3491,8 @@ class Bot:
         sent: set[str] = set()
         while True:
             await asyncio.sleep(30)
+            if int(time.time()) % 900 < 30:
+                config.trim_memory()
             try:
                 await self.lt_track_job()
             except Exception:  # noqa: BLE001
