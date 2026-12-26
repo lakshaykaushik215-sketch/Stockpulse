@@ -213,6 +213,20 @@ class PriceEngine:
                 await asyncio.sleep(0.5)
             await asyncio.sleep(20)
 
+    # How often prices are fetched. Every fetch costs data on the server's monthly allowance, so:
+    # market hours: every 15 s (5 s while a dashboard is open); market closed: every 30 minutes.
+    MARKET_PACE, WATCHED_PACE, CLOSED_PACE = 15.0, 5.0, 1800.0
+
+    def pace(self) -> float:
+        if self.source.name == "mock":
+            return self.interval
+        from datetime import datetime, timedelta, timezone
+        now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
+        mins = now.hour * 60 + now.minute
+        if now.weekday() < 5 and 9 * 60 <= mins <= 15 * 60 + 45:
+            return max(self.interval, self.WATCHED_PACE if self._subs else self.MARKET_PACE)
+        return max(self.interval, self.CLOSED_PACE)
+
     async def run(self):
         asyncio.create_task(self.refresh_records())
         while True:
@@ -230,4 +244,10 @@ class PriceEngine:
                     except asyncio.QueueEmpty:
                         pass
                 sub.put_nowait(fresh)
-            await asyncio.sleep(max(0.05, self.interval - (time.time() - t0)))
+            wait = self.pace()
+            self.current_pace = wait
+            end = t0 + wait
+            while time.time() < end:              # wake early when a dashboard opens or the market opens
+                await asyncio.sleep(min(5.0, max(0.05, end - time.time())))
+                if self.pace() < wait:
+                    break

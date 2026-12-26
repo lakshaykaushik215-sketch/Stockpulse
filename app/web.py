@@ -1,5 +1,6 @@
 """Website: live dashboard pushed over a WebSocket every refresh."""
 import asyncio
+import json
 import time
 from pathlib import Path
 
@@ -135,7 +136,7 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         mine = engine.user_symbols(store.uid) | set(config.INDICES)
         quotes = {s: view[s].to_dict() | {"label": display_symbol(s)} for s in mine if s in view}
         return {"type": "tick", "ts": time.time(), "source": engine.source.name,
-                "interval": engine.interval, "cycle_ms": engine.last_cycle_ms,
+                "interval": round(getattr(engine, "current_pace", engine.interval)), "cycle_ms": engine.last_cycle_ms,
                 "health": engine.health(),
                 "quotes": quotes, "portfolio": portfolio_summary(store, engine.quotes),
                 "watchlist": store.watchlist, "indices": list(config.INDICES),
@@ -532,9 +533,15 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         sub = engine.subscribe()
         try:
             await sock.send_json(snapshot())
+            last = None
             while True:
                 await sub.get()
-                await sock.send_json(snapshot())
+                snap = snapshot()
+                same = json.dumps({k: v for k, v in snap.items() if k not in ("ts", "cycle_ms")}, sort_keys=True, default=str)
+                if same == last:            # nothing changed: send nothing (saves the server's data allowance)
+                    continue
+                last = same
+                await sock.send_json(snap)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:

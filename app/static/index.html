@@ -359,18 +359,31 @@ const api = async (path, opts) => {
   return r.json();
 };
 
+// Live prices only while the page is on screen: a hidden tab stops using the server's data allowance.
+let liveWs = null, hideTimer = null;
 function connect() {
+  if (document.hidden || (liveWs && liveWs.readyState <= 1)) return;
   let opened = false;
   let ws;
   try { ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws"); }
   catch { return startDemo(); }
+  liveWs = ws;
   ws.onopen = () => { opened = true; };
   ws.onmessage = (e) => render(JSON.parse(e.data));
   ws.onclose = () => {
+    if (liveWs === ws) liveWs = null;
+    if (document.hidden) { $("status").textContent = "Paused (page not on screen)"; return; }
     $("dot").className = "dot"; $("status").textContent = opened ? "Reconnecting…" : "Waking up the server…";
-    setTimeout(connect, opened ? 2000 : 4000);
+    setTimeout(connect, opened ? 3000 : 8000);
   };
 }
+document.addEventListener("visibilitychange", () => {
+  if (demo) return;
+  clearTimeout(hideTimer);
+  if (document.hidden) hideTimer = setTimeout(() => { if (document.hidden && liveWs) liveWs.close(); }, 60000);
+  else connect();
+});
+const onScreen = (fn) => () => { if (!document.hidden) fn(); };
 
 // ---------------- rendering ----------------
 function render(s) {
@@ -931,7 +944,7 @@ function chartSvg(d) {
     <defs><linearGradient id="g" x1="0" x2="0" y1="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".22"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
     ${base}<path d="${line}L${x(pts.length - 1)},${H}L${x(0)},${H}Z" fill="url(#g)"/><path d="${line}" fill="none" stroke="${color}" stroke-width="2" vector-effect="non-scaling-stroke"/></svg>`;
 }
-setInterval(async () => { if (selected) { try { chartPts = await api("/api/chart/" + encodeURIComponent(selected)); } catch {} } }, 60000);
+setInterval(async () => { if (selected && !document.hidden) { try { chartPts = await api("/api/chart/" + encodeURIComponent(selected)); } catch {} } }, 180000);
 
 // ---------------- news ----------------
 async function loadNews() {
@@ -944,7 +957,7 @@ async function loadNews() {
 }
 $("tab-mine").onclick = () => { newsMode = "mine"; $("tab-mine").className = "on"; $("tab-sel").className = ""; loadNews(); };
 $("tab-sel").onclick = () => { newsMode = "sel"; $("tab-sel").className = "on"; $("tab-mine").className = ""; loadNews(); };
-setInterval(loadNews, 5 * 60000);
+setInterval(onScreen(loadNews), 10 * 60000);
 
 // ---------------- search ----------------
 let searchTimer;
@@ -1108,7 +1121,7 @@ function startDemo() {
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(1); loadHabits(); loadVsNifty(); loadScore(); setInterval(loadJourney, 300000); setInterval(() => { loadPicks(); loadScore(); }, 300000); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(1); loadHabits(); loadVsNifty(); loadScore(); setInterval(onScreen(loadJourney), 600000); setInterval(onScreen(() => { loadPicks(); loadScore(); }), 600000); }
 </script>
 </body>
 </html>

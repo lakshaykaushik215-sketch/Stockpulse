@@ -4690,14 +4690,14 @@ class Bot:
             return
         ud = self.store.root["users"][uid]
         if len(text) > 4000:
-            # a big backup is a file: send it at most every 10 minutes, not on every small change
+            # a big backup is a file: send it at most every 30 minutes, not on every small change
             last = self._file_backup_at.get(uid, 0)
-            if time.time() - last < 600:
+            if time.time() - last < 1800:
                 if uid not in self._backup_later:
                     self._backup_later.add(uid)
 
                     async def later():
-                        await asyncio.sleep(600 - (time.time() - last) + 1)
+                        await asyncio.sleep(1800 - (time.time() - last) + 1)
                         self._backup_later.discard(uid)
                         self.schedule_backup(uid)
                     asyncio.get_running_loop().create_task(later())
