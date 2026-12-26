@@ -81,6 +81,11 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
     @app.middleware("http")
     async def guard(request: Request, call_next):
         path = request.url.path
+        resp = await _guarded(request, call_next, path)
+        config.count_data(400 + int(resp.headers.get("content-length") or 2000))
+        return resp
+
+    async def _guarded(request, call_next, path):
         if path in PUBLIC_FILES or path == "/healthz" or path.startswith("/broker/"):
             return await call_next(request)
         qk = request.query_params.get("key")
@@ -129,7 +134,8 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
             return JSONResponse({"ok": False, "bot": "stopped"}, status_code=503)
         return {"ok": True, "bot": "running" if hb.get("t") else hb.get("error", "starting"),
                 "memory_mb": round(config.memory_mb() or 0),
-                "uptime_min": round((time.time() - config.PROCESS_START) / 60)}
+                "uptime_min": round((time.time() - config.PROCESS_START) / 60),
+                "data_mb_month": round(config.data_gb() * 1000)}
 
     def snapshot() -> dict:
         view = engine.quotes
@@ -541,7 +547,9 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 if same == last:            # nothing changed: send nothing (saves the server's data allowance)
                     continue
                 last = same
-                await sock.send_json(snap)
+                body = json.dumps(snap, separators=(",", ":"), default=str)
+                config.count_data(len(body) * 0.4 + 60)     # websocket messages are compressed
+                await sock.send_text(body)
         except (WebSocketDisconnect, RuntimeError):
             pass
         finally:

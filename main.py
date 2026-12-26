@@ -87,6 +87,7 @@ async def keep_awake():
 
 async def main():
     config.limit_malloc_arenas()
+    config.meter_httpx()
     source_name = "mock" if "--demo" in sys.argv else config.DATA_SOURCE
     store = Store()
     brokers = None

@@ -277,6 +277,22 @@ class Bot:
                              "Here you can still use /web (your dashboard link), /connect (link your broker) and /status.",
                         reply_markup={"remove_keyboard": True})
 
+    async def data_meter_job(self):
+        """Keep the monthly data count across restarts, and warn the owner before the free 5 GB runs out."""
+        root = self.store.root
+        config.count_data(0)
+        root["data_meter"] = {"month": config.DATA["month"], "bytes": config.DATA["bytes"],
+                              "warned": config.DATA.get("warned", 0)}
+        gb, lim = config.data_gb(), config.DATA_LIMIT_GB
+        level = 2 if gb > lim * 0.8 else 1 if gb > lim * 0.6 else 0
+        if level > config.DATA.get("warned", 0) and self.owners():
+            config.DATA["warned"] = root["data_meter"]["warned"] = level
+            await self.send(self.owners()[0],
+                            f"📶 <b>Server data this month: about {gb:.1f} of {lim:.0f} GB</b> (Render's free limit).\n"
+                            + ("Prices now update every 5 minutes to stay under the limit until the 1st."
+                               if level == 2 else "All fine for now. If it reaches 4 GB, prices will update less often."))
+        self.store.save()
+
     async def clear_old_keyboards(self):
         """Once per person: take away the old button keyboard (Telegram keeps it on the phone
         until the bot says so) and send the dashboard link."""
@@ -3493,6 +3509,7 @@ class Bot:
             await asyncio.sleep(30)
             if int(time.time()) % 900 < 30:
                 config.trim_memory()
+                await self.data_meter_job()
             try:
                 await self.lt_track_job()
             except Exception:  # noqa: BLE001
@@ -4556,6 +4573,13 @@ class Bot:
                 body["r"]["mk"] = r["master_key"]        # key for everyone's saved broker logins
             if r.get("ai_log_file"):
                 body["r"]["aif"] = r["ai_log_file"]      # AI track record file
+            dm = r.get("data_meter")
+            if dm:                                       # this month's data use (rounded, so it rarely changes)
+                body["r"]["dm"] = {"month": dm["month"], "bytes": round(dm["bytes"] / 5e7) * 5e7, "warned": dm.get("warned", 0)}
+            if r.get("lt_track"):
+                body["r"]["ltt"] = r["lt_track"]         # record of past long-term picks
+            if r.get("vapid"):
+                body["r"]["vk"] = r["vapid"]             # phone-notification keys
         return json.dumps(body, separators=(",", ":"))
 
     async def _read_pinned(self, chat_id) -> tuple[dict | None, int | None, str]:
@@ -4627,6 +4651,12 @@ class Bot:
                     root["invites"].setdefault(k, v)
                 if rr.get("mk"):
                     root.setdefault("master_key", rr["mk"])
+                if rr.get("dm") and not root.get("data_meter"):
+                    root["data_meter"] = rr["dm"]
+                if rr.get("ltt") and not root.get("lt_track"):
+                    root["lt_track"] = rr["ltt"]
+                if rr.get("vk") and not root.get("vapid"):
+                    root["vapid"] = rr["vk"]
                 if rr.get("aif") and not root.get("ai_log"):
                     root["ai_log_file"] = rr["aif"]
                     try:
@@ -4648,6 +4678,11 @@ class Bot:
                 n = crypto.rotate_all()
                 if n:
                     log.info("Moved %d saved broker logins to the new encryption key", n)
+        dm = self.store.root.get("data_meter") or {}
+        config.count_data(0)
+        if dm.get("month") == config.DATA["month"]:          # carry this month's count over a restart
+            config.DATA["bytes"] = max(config.DATA["bytes"], 0) + float(dm.get("bytes") or 0)
+            config.DATA["warned"] = dm.get("warned", 0)
         self.store.save()
         self._backup_dirty.clear()
         if self.store.root.get("master_key") and self.owners():

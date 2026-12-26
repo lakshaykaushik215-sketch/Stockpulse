@@ -75,6 +75,49 @@ PROCESS_START = time.time()
 BOT_HEARTBEAT = {"t": None, "started": None}
 
 
+# ---- data meter: Render's free plan allows 5 GB of outbound data a month ----
+DATA_LIMIT_GB = 5.0
+DATA = {"month": "", "bytes": 0.0}
+
+
+def _month() -> str:
+    import time as _t
+    return _t.strftime("%Y-%m", _t.gmtime(_t.time() + 19800))
+
+
+def count_data(n: float):
+    m = _month()
+    if DATA["month"] != m:
+        DATA.update(month=m, bytes=0.0, warned=0)
+    DATA["bytes"] += n
+
+
+def data_gb() -> float:
+    count_data(0)
+    return DATA["bytes"] / 1e9
+
+
+def meter_httpx():
+    """Count what every outgoing request sends (plus a little for the network's replies)."""
+    import httpx
+    if getattr(httpx.AsyncClient, "_metered", False):
+        return
+    orig = httpx.AsyncClient.send
+
+    async def send(self, request, *a, **k):
+        out = 700 + len(str(request.url)) + sum(len(x) + len(y) + 4 for x, y in request.headers.raw)
+        try:
+            out += len(request.content or b"")
+        except Exception:  # noqa: BLE001  (streamed body)
+            out += 1000
+        resp = await orig(self, request, *a, **k)
+        size = int(resp.headers.get("content-length") or 0) or 20000
+        count_data(out + size * 0.03)          # each reply is acknowledged, about 3% of its size
+        return resp
+    httpx.AsyncClient.send = send
+    httpx.AsyncClient._metered = True
+
+
 def limit_malloc_arenas():
     """Fewer memory pools for background threads: less wasted memory on a 512 MB server."""
     try:

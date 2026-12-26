@@ -223,6 +223,10 @@ class PriceEngine:
         from datetime import datetime, timedelta, timezone
         now = datetime.now(timezone(timedelta(hours=5, minutes=30)))
         mins = now.hour * 60 + now.minute
+        from . import config
+        gb = config.data_gb()
+        if gb > config.DATA_LIMIT_GB * 0.8:        # near the monthly limit: slow right down
+            return max(self.interval, 300.0 if now.weekday() < 5 and 9 * 60 <= mins <= 15 * 60 + 45 else self.CLOSED_PACE)
         if now.weekday() < 5 and 9 * 60 <= mins <= 15 * 60 + 45:
             return max(self.interval, self.WATCHED_PACE if self._subs else self.MARKET_PACE)
         return max(self.interval, self.CLOSED_PACE)
