@@ -4,7 +4,8 @@ Order: NSE's quote page, then BSE's, then NSE's official end-of-day file (yester
 Exchanges sometimes refuse cloud servers, so each one is tested at startup (the result is on
 /healthz) and left alone for a while after a failure. Used only for the few stocks Yahoo missed.
 """
-import asyncio
+import csv
+import io
 import logging
 import re
 import time
@@ -55,15 +56,34 @@ def parse_bse(j: dict, sym: str) -> Quote | None:
                  high=_f(h.get("High")), low=_f(h.get("Low")), volume=0, currency="INR", market_time=0.0)
 
 
+def parse_day(text: str, when: float) -> dict[str, Quote]:
+    """NSE's daily price file -> {"ITC.NS": Quote} with that day's close."""
+    rd = csv.DictReader(io.StringIO(text), skipinitialspace=True)
+    out = {}
+    for row in rd:
+        row = {(k or "").strip().upper(): (v or "").strip() if isinstance(v, str) else "" for k, v in row.items()}
+        price = _f(row.get("CLOSE_PRICE"))
+        if row.get("SERIES") not in ("EQ", "BE", "BZ") or price <= 0:
+            continue
+        s = row["SYMBOL"] + ".NS"
+        out[s] = Quote(symbol=s, name=s, price=price, prev_close=_f(row.get("PREV_CLOSE")), open=_f(row.get("OPEN_PRICE")),
+                       high=_f(row.get("HIGH_PRICE")), low=_f(row.get("LOW_PRICE")), volume=int(_f(row.get("TTL_TRD_QNTY"))),
+                       currency="INR", market_time=when)
+    return out
+
+
 class Backup:
     def __init__(self):
         self.nse = httpx.AsyncClient(headers=UA | {"Referer": NSE + "/get-quotes/equity?symbol=HDFCBANK"},
                                      timeout=12, follow_redirects=True)
         self.bse = httpx.AsyncClient(headers=UA | {"Referer": "https://www.bseindia.com/", "Origin": "https://www.bseindia.com"},
                                      timeout=12, follow_redirects=True)
-        self.status = {"nse": "not tested", "bse": "not tested"}
+        self.status = {"nse": "not tested", "bse": "not tested", "daily_file": "not tested"}
         self.down = {"nse": 0.0, "bse": 0.0}
-        self.codes: dict[str, str] = {}
+        self.codes: dict[str, str] = {"RELIANCE.NS": "500325"}
+        self.day: dict[str, Quote] = {}              # NSE's official end-of-day file
+        self.day_date = ""
+        self.day_try = 0.0
 
     def _bad(self, which: str, why: str):
         self.status[which] = why
@@ -104,7 +124,7 @@ class Backup:
         if re.fullmatch(r"\d{6}", base):
             return base
         if sym not in self.codes:
-            r = await self._get("bse", BSE + "/Msource/1D/getQouteSearch.aspx", {"Type": "EQ", "text": base, "flag": "site"})
+            r = await self._get("bse", BSE + "/BseIndiaAPI/api/PeerSmartSearch/w", {"Type": "SS", "text": base})
             if r is None:
                 return None
             m = re.search(rf"<\w+>{re.escape(base)}</\w+>\s+\w+\s+(\d{{6}})", r.text.replace("&nbsp;", " "))
@@ -127,6 +147,31 @@ class Backup:
             self.status["bse"] = "ok"
         return q
 
+    async def load_day(self):
+        """The newest official daily file (published in the evening). Checked at most once an hour."""
+        if time.time() - self.day_try < 3600:
+            return
+        self.day_try = time.time()
+        d = datetime.now(IST).date()
+        for _ in range(7):
+            if d.isoformat() == self.day_date:
+                return
+            if d.weekday() < 5:
+                try:
+                    r = await self.nse.get(f"https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{d:%d%m%Y}.csv")
+                except httpx.HTTPError as e:
+                    self.status["daily_file"] = e.__class__.__name__
+                    return
+                if r.status_code == 200 and "SYMBOL" in r.text[:200].upper():
+                    when = datetime(d.year, d.month, d.day, 15, 30, tzinfo=IST).timestamp()
+                    self.day, self.day_date = parse_day(r.text, when), d.isoformat()
+                    self.status["daily_file"] = f"ok, {len(self.day)} stocks, {self.day_date}"
+                    return
+                if r.status_code != 404:                     # 404 = not published yet, or a holiday
+                    self.status["daily_file"] = f"HTTP {r.status_code}"
+                    return
+            d -= timedelta(days=1)
+
     async def test(self):
         """Which of them answers this server? Shown on /healthz."""
         for name, f in (("nse", self.from_nse), ("bse", self.from_bse)):
@@ -136,4 +181,5 @@ class Backup:
                     self.status[name] = "no price in the answer"
             except Exception as e:  # noqa: BLE001
                 self.status[name] = e.__class__.__name__
+        await self.load_day()
         log.info("Backup prices: %s", self.status)
