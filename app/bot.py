@@ -567,23 +567,53 @@ class Bot:
                    "to also remove stocks that aren't in the list.")
 
     async def _resolve_row(self, row: dict) -> str | None:
+        """File row -> stock symbol. The ISIN (the share's ID, the same on NSE and BSE) finds the company.
+        NSE is used unless the file says the stock is on BSE: it's the same share either way, and NSE
+        has more trading and better price data."""
         q = row["query"].strip()
-        if row.get("isin"):
-            hits = await self.engine.source.search(row["isin"])
+        want_bse = str(row.get("exch") or "").upper().startswith("BSE") or bool(re.search(r"(?i)\bbse\b|\.bo$", q))
+
+        def pick(hits):
             hits = [h for h in hits if h["symbol"].endswith((".NS", ".BO"))]
-            if hits:
-                return hits[0]["symbol"]
+            if not hits:
+                return None
+            pref = [h for h in hits if h["symbol"].endswith(".BO" if want_bse else ".NS")]
+            return (pref or hits)[0]["symbol"]
+        if row.get("isin"):
+            sym = pick(await self.engine.source.search(row["isin"]))
+            if sym:
+                return await self._prefer_nse(sym, want_bse)
         if re.fullmatch(r"[A-Za-z0-9&\-\.\^]+", q):
             sym = normalize_symbol(q)
             if await self.engine.get(sym):
-                return sym
+                return await self._prefer_nse(sym, want_bse)
         clean = re.sub(r"(?i)\b(ltd|limited|eq|be|nse|bse)\b\.?", "", q).strip(" .-")
         for query in (clean, q):
-            hits = await self.engine.source.search(query)
-            hits = [h for h in hits if h["symbol"].endswith((".NS", ".BO"))]
-            if hits:
-                return hits[0]["symbol"]
+            sym = pick(await self.engine.source.search(query))
+            if sym:
+                return await self._prefer_nse(sym, want_bse)
         return None
+
+    async def _prefer_nse(self, sym: str, want_bse: bool = False) -> str:
+        """A BSE result becomes its NSE twin when that exists (INFY.BO -> INFY.NS; 500209.BO -> INFY.NS by name)."""
+        if want_bse or not sym.endswith(".BO"):
+            return sym
+        from . import longterm
+        twin = longterm.twin(sym)
+        if twin != sym:
+            bq, nq = await self.engine.get(sym), await self.engine.get(twin)
+            ok = nq and (not bq or not bq.price or abs(nq.price / bq.price - 1) < 0.03)
+            return twin if ok else sym
+        q = await self.engine.get(sym)                  # a BSE number code: look the company up by name
+        if q and q.name and q.name != sym:
+            try:
+                hits = [h["symbol"] for h in await self.engine.source.search(q.name) if h["symbol"].endswith(".NS")]
+            except Exception:  # noqa: BLE001
+                hits = []
+            nq = await self.engine.get(hits[0]) if hits else None
+            if nq and q.price and abs(nq.price / q.price - 1) < 0.03:     # same share: prices match
+                return hits[0]
+        return sym
 
     async def _do_import(self, chat_id, rows, bad, replace_all, report=None):
         report = report or {"file": "pasted list", "used": [], "skipped": [f"{b} (couldn't read)" for b in bad]}

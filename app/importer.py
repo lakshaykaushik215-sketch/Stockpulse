@@ -10,6 +10,7 @@ QTY_HEADERS = ("quantity", "qty", "shares", "units", "holding")
 AVG_HEADERS = ("average buy price", "avg. cost", "avg cost", "average price", "avg price", "average cost",
                "buy average", "buy avg", "avg", "average", "buy price", "cost price", "purchase price", "cost")
 ISIN_HEADERS = ("isin",)
+EXCH_HEADERS = ("exchange", "exch", "exchange name")
 DATE_HEADERS = ("buy date", "purchase date", "trade date", "date of purchase", "date")
 
 
@@ -107,6 +108,7 @@ def parse_file_report(data: bytes, filename: str) -> tuple[list[dict], list[str]
             if si is None or qi is None or si == qi:
                 continue
             ai, ii, di = _find(header, AVG_HEADERS), _find(header, ISIN_HEADERS), _find(header, DATE_HEADERS)
+            xi = _find(header, EXCH_HEADERS)
             if di in (si, qi, ai):
                 di = None
             col = lambda i: str(header[i]).strip() if i is not None else None  # noqa: E731
@@ -127,7 +129,9 @@ def parse_file_report(data: bytes, filename: str) -> tuple[list[dict], list[str]
                     continue
                 isin = str(r[ii]).strip() if ii is not None and ii < len(r) and r[ii] else ""
                 when = _date(r[di]) if di is not None and di < len(r) else None
-                rows.append({"query": label, "isin": isin, "qty": qty, "avg": avg, "line": label, "date": when})
+                exch = str(r[xi]).strip().upper() if xi is not None and xi < len(r) and r[xi] else ""
+                rows.append({"query": label, "isin": isin, "qty": qty, "avg": avg, "line": label, "date": when,
+                             "exch": exch})
                 used["rows"] += 1
             report["used"].append(used)
             found = True
