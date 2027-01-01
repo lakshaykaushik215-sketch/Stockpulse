@@ -566,32 +566,60 @@ class Bot:
                    "Add the word <code>replace</code> (e.g. <code>/import replace</code>, or as the file's caption) "
                    "to also remove stocks that aren't in the list.")
 
+    # Broker names for ETFs that aren't their trading symbol
+    ETF_ALIASES = {"NETFSILVER": "SILVERBEES", "NETFGOLD": "GOLDBEES", "NETFNIF100": "NIF100BEES",
+                   "HDFC GOLD ETF": "HDFCGOLD", "HDFC SILVER ETF": "HDFCSILVER", "SBI GOLD ETF": "SETFGOLD",
+                   "ICICI GOLD ETF": "GOLDIETF", "NIPPON GOLD ETF": "GOLDBEES", "NIPPON SILVER ETF": "SILVERBEES"}
+
     async def _resolve_row(self, row: dict) -> str | None:
         """File row -> stock symbol. The ISIN (the share's ID, the same on NSE and BSE) finds the company.
         NSE is used unless the file says the stock is on BSE: it's the same share either way, and NSE
-        has more trading and better price data."""
+        has more trading and better price data. A match whose price is nowhere near the file's buy
+        price (more than 10x off) is the wrong company, so the next way of finding it is tried."""
         q = row["query"].strip()
         want_bse = str(row.get("exch") or "").upper().startswith("BSE") or bool(re.search(r"(?i)\bbse\b|\.bo$", q))
+        avg = row.get("avg")
 
-        def pick(hits):
-            hits = [h for h in hits if h["symbol"].endswith((".NS", ".BO"))]
-            if not hits:
+        async def sane(sym):
+            if not sym:
                 return None
-            pref = [h for h in hits if h["symbol"].endswith(".BO" if want_bse else ".NS")]
-            return (pref or hits)[0]["symbol"]
+            sym = await self._prefer_nse(sym, want_bse)
+            if avg:
+                qt = await self.engine.get(sym)
+                if qt and qt.price and not (avg / 10 <= qt.price <= avg * 10):
+                    return None
+            return sym
+
+        async def best(hits):
+            """Search results, preferred exchange first; the first that passes the price check."""
+            hits = [h["symbol"] for h in hits if h["symbol"].endswith((".NS", ".BO"))]
+            end = ".BO" if want_bse else ".NS"
+            for sym in [x for x in hits if x.endswith(end)] + [x for x in hits if not x.endswith(end)]:
+                got = await sane(sym)
+                if got:
+                    return got
+            return None
+        up = q.upper()
+        alias = self.ETF_ALIASES.get(up)
+        m = re.match(r"^[A-Z]+(?:AMC|AML|MF)\s*-\s*([A-Z0-9&]+)$", up)      # "MIRAEAMC - SMALL250" -> SMALL250
+        cand = alias or (self.ETF_ALIASES.get(m.group(1), m.group(1)) if m else None)
+        if cand:
+            sym = normalize_symbol(cand + (".BO" if want_bse else ""))
+            if await self.engine.get(sym) and (got := await sane(sym)):
+                return got
         if row.get("isin"):
-            sym = pick(await self.engine.source.search(row["isin"]))
-            if sym:
-                return await self._prefer_nse(sym, want_bse)
+            got = await best(await self.engine.source.search(row["isin"]))
+            if got:
+                return got
         if re.fullmatch(r"[A-Za-z0-9&\-\.\^]+", q):
             sym = normalize_symbol(q)
-            if await self.engine.get(sym):
-                return await self._prefer_nse(sym, want_bse)
+            if await self.engine.get(sym) and (got := await sane(sym)):
+                return got
         clean = re.sub(r"(?i)\b(ltd|limited|eq|be|nse|bse)\b\.?", "", q).strip(" .-")
         for query in (clean, q):
-            sym = pick(await self.engine.source.search(query))
-            if sym:
-                return await self._prefer_nse(sym, want_bse)
+            got = await best(await self.engine.source.search(query))
+            if got:
+                return got
         return None
 
     async def _prefer_nse(self, sym: str, want_bse: bool = False) -> str:
@@ -675,16 +703,19 @@ class Bot:
         from . import statement
         kind = statement.kind_of(st)
         note = await self.send(chat_id, "⏳ Reading your file…")
-        keys = {}
+        keys, price_hint = {}, {}
         for group in ("buys_sells", "closed", "open", "summary"):
             for r in st[group]:
                 keys.setdefault((r["label"], r.get("isin", "")), None)
+                p = r.get("avg") or r.get("price") or r.get("buy_price")
+                if p:
+                    price_hint.setdefault((r["label"], r.get("isin", "")), p)
         sem = asyncio.Semaphore(4)
 
         async def one(k):
             async with sem:
                 try:
-                    return k, await self._resolve_row({"query": k[0], "isin": k[1]})
+                    return k, await self._resolve_row({"query": k[0], "isin": k[1], "avg": price_hint.get(k)})
                 except Exception:  # noqa: BLE001
                     return k, None
         for k, sym in await asyncio.gather(*(one(k) for k in keys)):
