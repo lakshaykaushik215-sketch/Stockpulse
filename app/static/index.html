@@ -31,6 +31,7 @@
   .brand { font-weight: 750; font-size: 18px; letter-spacing: -.3px; white-space: nowrap; }
   .brand span { color: var(--accent); }
   .search { position: relative; flex: 1; max-width: 460px; }
+  #dates input[type=date] { padding: 7px 8px; font-size: 15px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); color: var(--text); color-scheme: light dark; }
   .search input { width: 100%; padding: 9px 12px; border: 1px solid var(--line); border-radius: 8px;
                   background: var(--bg); color: var(--text); font-size: 14px; }
   .results { position: absolute; top: 42px; left: 0; right: 0; background: var(--card); border: 1px solid var(--line);
@@ -259,6 +260,8 @@
         <tbody id="holdings"></tbody>
       </table>
       </div>
+      <div class="abtns" style="margin:10px 0 0"><button type="button" class="btn" id="dates-btn">📅 Buy dates <span id="dates-n"></span></button></div>
+      <div id="dates" hidden></div>
       <form class="add" id="add-form">
         <input name="symbol" placeholder="Symbol (e.g. INFY)" required>
         <input name="qty" type="number" step="any" min="0" placeholder="Qty" required>
@@ -397,6 +400,11 @@ function render(s) {
     const b = $("banner"); b.style.display = "block"; b.style.background = "var(--down-bg)";
     b.textContent = "Prices aren't updating: " + h.error + (h.last_ok ? " (last good update " + new Date(h.last_ok * 1000).toLocaleTimeString("en-IN") + ")" : "") + ". It retries by itself. Until then you see the last prices it got.";
   } else if (!demo && $("banner").style.background) { $("banner").style.display = "none"; $("banner").style.background = ""; }
+
+  if (!demo && !h.error && s.stale) {
+    const b = $("banner"); b.style.display = "block"; b.style.background = "var(--down-bg)";
+    b.textContent = `Showing the last saved price for ${s.stale.n} stock${s.stale.n > 1 ? "s" : ""} (from ${new Date(s.stale.since * 1000).toLocaleString("en-IN", { day: "numeric", month: "short", hour: "numeric", minute: "2-digit" })}) until live prices arrive.`;
+  }
 
   // stats
   $("s-current").textContent = inr(p.current);
@@ -747,7 +755,7 @@ document.addEventListener("change", async (e) => {
   $("do-out").prepend(wait);
   let res; try { res = await api(`/api/upload?name=${encodeURIComponent(f.name)}`, { method: "POST", body: await f.arrayBuffer() }); }
   catch { res = { replies: [{ text: "⚠️ Couldn't upload that file." }] }; }
-  wait.remove(); showReplies("Import " + f.name, res.replies || []);
+  wait.remove(); showReplies("Import " + f.name, res.replies || []); loadDates(!$("dates").hidden);
 });
 drawDo();
 
@@ -828,6 +836,37 @@ document.addEventListener("click", async (e) => {
   b.disabled = true;
   await api("/api/do", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: "/todo done " + b.dataset.todo }) }).catch(() => {});
   loadHabits();
+});
+
+// ---------------- buy dates (for tax and the Nifty comparison) ----------------
+async function loadDates(open) {
+  let d; try { d = await api("/api/buydates"); } catch { return; }
+  $("dates-n").textContent = d.missing ? `(${d.missing} missing)` : "";
+  $("dates-btn").parentElement.style.display = d.stocks.length ? "" : "none";
+  if (!open) return;
+  const today = new Date(Date.now() + 19800000).toISOString().slice(0, 10);
+  $("dates").hidden = false;
+  $("dates").innerHTML = `<form id="dates-form"><div class="muted" style="margin:8px 0">Shares held for over a year are taxed less. Pick when you bought each stock. If you bought it in parts, use the latest date. Your broker's app shows the exact dates.</div>
+    ${d.stocks.map((x) => `<label style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 0;border-top:1px solid var(--line)"><span style="min-width:0"><b>${esc(x.label)}</b><br><span class="muted" style="font-size:12.5px">${fmt(x.qty, 0)} at ₹${fmt(x.avg)}</span></span>
+      <input type="date" name="${esc(x.symbol)}" max="${today}" min="1990-01-01" value="${x.date || ""}" data-was="${x.date || ""}" style="flex:none;width:150px"></label>`).join("")}
+    <div class="abtns" style="margin-top:10px"><button class="btn">💾 Save dates</button><button type="button" class="btn" id="dates-close">Close</button></div><div class="muted" id="dates-msg" role="status"></div></form>`;
+}
+document.addEventListener("click", (e) => {
+  if (e.target.closest("#dates-btn")) { if ($("dates").hidden) loadDates(true); else $("dates").hidden = true; }
+  if (e.target.id === "dates-close") $("dates").hidden = true;
+});
+document.addEventListener("submit", async (e) => {
+  if (e.target.id !== "dates-form") return;
+  e.preventDefault();
+  const dates = {};
+  e.target.querySelectorAll("input[type=date]").forEach((i) => { if (i.value && i.value !== i.dataset.was) dates[i.name] = i.value; });
+  if (!Object.keys(dates).length) { $("dates-msg").textContent = "Pick at least one date first."; return; }
+  try {
+    const r = await api("/api/buydates", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ dates }) });
+    await loadDates(true);
+    $("dates-msg").textContent = `✅ Saved ${r.saved} date${r.saved === 1 ? "" : "s"}.`;
+    loadVsNifty();
+  } catch (err) { $("dates-msg").textContent = "⚠️ " + (err.message || "Couldn't save. Try again."); }
 });
 
 async function loadVsNifty() {
@@ -1103,6 +1142,7 @@ function startDemo() {
         goal_plan: { goal: 2000000, years: 10, risk: "balanced", rate: 0.12, now: 29000, sip_needed: 8400, progress: 0.015, projected: 2100000, on_track: true },
         todo: { month: "2026-12", amount: 10000, items: [{ symbol: "NIFTYBEES.NS", label: "NIFTYBEES", qty: 23, price: 280, amount: 6440, done: false, why: "index fund: the steady base" },
           { symbol: "ICICIBANK.NS", label: "ICICIBANK", qty: 2, price: 1250, amount: 2500, done: true, why: "below its share of your plan" }] }, harvest: null };
+    if (u.pathname === "/api/buydates") return m === "POST" ? { ok: true, saved: 0 } : { missing: 0, stocks: [] };
     if (u.pathname === "/api/vsnifty") return { you: 16.2, nifty: 13.1, since: "2024-05-01" };
     if (u.pathname === "/api/build") { const amt = +u.searchParams.get("amount"); return { ready: true, split: [0.55, 0.35, 0.10], index: { amount: amt * 0.55, units: Math.floor(amt * 0.55 / 280), price: 280 },
         stock_amount: amt * 0.35, trade_amount: amt * 0.1, sip: null, stocks: [{ symbol: "ICICIBANK.NS", label: "ICICIBANK", qty: Math.floor(amt * 0.035 / Q["ICICIBANK.NS"].price), price: Q["ICICIBANK.NS"].price, cost: amt * 0.035, sector: "Banks" }] }; }
@@ -1126,7 +1166,7 @@ function startDemo() {
 
 const forceDemo = new URLSearchParams(location.search).has("demo");
 if (location.search.includes("key=")) history.replaceState(null, "", location.pathname);   // keep the private key out of the address bar
-if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(1); loadHabits(); loadVsNifty(); loadScore(); setInterval(onScreen(loadJourney), 600000); setInterval(onScreen(() => { loadPicks(); loadScore(); }), 600000); }
+if (forceDemo || !/^https?:$/.test(location.protocol)) startDemo(); else { connect(); loadNews(); loadJourney(); loadPicks(); loadBuyNow(); loadLongTerm(1); loadHabits(); loadVsNifty(); loadDates(); loadScore(); setInterval(onScreen(loadJourney), 600000); setInterval(onScreen(() => { loadPicks(); loadScore(); }), 600000); }
 </script>
 </body>
 </html>

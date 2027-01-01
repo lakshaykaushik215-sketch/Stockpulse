@@ -113,7 +113,9 @@ it spots are recorded for the tax report.
 
 Zerodha's redirect URL is `https://<your-app>.onrender.com/broker/zerodha/callback`. Upstox and
 Angel One need the server IPs `74.220.52.173` and `74.220.60.219` in the app's allowed IPs.
-People without a linked broker get the free Yahoo prices.
+People without a linked broker get the free Yahoo prices. NSE's and BSE's own sites refuse Render's
+servers (HTTP 403, tested January 2027), so they can't be a second source there; a linked Upstox or
+Angel One account is. The last closing prices are kept in the backup and shown until live ones arrive.
 
 ## AI models and Claude in the buy / hold / sell view
 

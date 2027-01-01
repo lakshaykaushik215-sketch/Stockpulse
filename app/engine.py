@@ -28,8 +28,8 @@ class PriceEngine:
         self.extra: dict[tuple[str, str], float] = {}   # (user, symbol) viewed recently -> time
         self._subs: set[asyncio.Queue] = set()
         self.last_cycle_ms = 0
-        from .sources.backup import Backup
-        self.backup = Backup()
+        self.saved: dict[str, Quote] = {}            # last prices kept over a restart (shown, never used for alerts)
+        self.recall((store.root.get("px") or {}).get("p"))
         self._gone: set[str] = set()                 # tracked stocks with no price yet
         self._retry = 5.0
         self.records: dict[str, dict] = {}       # symbol -> {"ath", "ath_date", "high52", "_fetched"}
@@ -48,6 +48,53 @@ class PriceEngine:
 
     def source_for(self, uid: str, sym: str) -> str:
         return "broker" if self.is_linked(uid) and sym in self.broker_quotes else "yahoo"
+
+    @property
+    def shown(self):
+        """Prices for display: live ones, else the last saved ones."""
+        return ChainMap(self.broker_quotes, self.yahoo_quotes, self.saved) if self.is_linked() \
+            else ChainMap(self.yahoo_quotes, self.saved)
+
+    def remember(self) -> dict:
+        """{symbol: [price, previous close, time]} of every held stock, for the backup."""
+        held = {s for u in self.store.root["users"].values() for s in u.get("holdings", {})} | {"^NSEI"}
+        out = {}
+        for s in sorted(held):
+            q = self.broker_quotes.get(s) or self.yahoo_quotes.get(s)
+            if q and q.price:
+                out[s] = [round(q.price, 2), round(q.prev_close, 2), int(q.market_time or time.time())]
+        return out
+
+    def recall(self, px: dict):
+        for s, v in (px or {}).items():
+            try:
+                self.saved[s] = Quote(symbol=s, name=self.names.get(s, s), price=float(v[0]), prev_close=float(v[1]),
+                                      market_time=float(v[2]))
+            except (TypeError, ValueError, IndexError):
+                continue
+
+    STUCK_AFTER = 20 * 60
+
+    def stuck(self, uid: str, now: float | None = None) -> list[str]:
+        """Held stocks whose price is missing or hasn't been refreshed for 20 minutes."""
+        now = now or time.time()
+        held = self.store.root["users"].get(str(uid), {}).get("holdings", {})
+        broker_ok = self.is_linked(uid)
+        got = getattr(self.source, "got_at", None)
+        out = []
+        for s in held:
+            if broker_ok and s in self.broker_quotes:
+                continue
+            if s not in self.yahoo_quotes or (got is not None and now - got.get(s, 0) > self.STUCK_AFTER):
+                out.append(s)
+        if not out and len(held) >= 3:               # answers arrive, but with old trades while the market moves
+            n = self.yahoo_quotes.get("^NSEI")
+            if n and n.market_time and now - n.market_time < 900:
+                old = [s for s in held if (q := self.yahoo_quotes.get(s)) and q.market_time and now - q.market_time > 3600
+                       and not (broker_ok and s in self.broker_quotes)]
+                if len(old) * 2 >= len(held):
+                    out = old
+        return sorted(out)
 
     def health(self) -> dict:
         if self.is_linked():
@@ -250,8 +297,6 @@ class PriceEngine:
 
     async def run(self):
         asyncio.create_task(self.refresh_records())
-        if self.source.name != "mock":
-            asyncio.create_task(self.backup.test())
         while True:
             t0 = time.time()
             try:

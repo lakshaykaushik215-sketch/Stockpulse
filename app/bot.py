@@ -18,7 +18,7 @@ from .analysis import analyse
 from .importer import parse_file_report, parse_text
 from . import tax, levels, tracker
 from .news import ago, news_for
-from .store import Store, portfolio_summary
+from .store import Store, portfolio_summary, keep_dates
 
 log = logging.getLogger(__name__)
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -190,6 +190,7 @@ class Bot:
         self.live_tasks: dict[int, asyncio.Task] = {}
         self._backup_task: asyncio.Task | None = None
         self._backup_text: dict[str, str] = {}
+        self._price_watch: dict[str, dict] = {}
         self._backup_dirty: set[str] = set()
         self.convo: dict[int, dict] = {}          # chat -> in-progress /connect answers
         self._pa_order: dict = {}                 # user -> stock order of their last advice list
@@ -292,6 +293,56 @@ class Bot:
                             + ("Prices now update every 5 minutes to stay under the limit until the 1st."
                                if level == 2 else "All fine for now. If it reaches 4 GB, prices will update less often."))
         self.store.save()
+
+    PRICE_DAY = (9 * 60 + 35, 15 * 60 + 30)
+
+    async def price_watch_job(self, now: float | None = None):
+        """Tell the person when prices are missing, stuck or look wrong during market hours."""
+        t = datetime.fromtimestamp(now or time.time(), IST)
+        mins, uid, day = t.hour * 60 + t.minute, self.store.uid, t.strftime("%Y-%m-%d")
+        if t.weekday() >= 5 or not self.PRICE_DAY[0] <= mins <= self.PRICE_DAY[1] or not uid.lstrip("-").isdigit() \
+                or not self.store.holdings or time.time() - config.PROCESS_START < 600:
+            return
+        w = self._price_watch.setdefault(uid, {"since": 0.0, "told": False, "day": "", "count": 0, "odd": set()})
+        if w["day"] != day:
+            w.update(day=day, count=0, odd=set())
+        ts = t.timestamp()
+        bad = self.engine.stuck(uid, ts)
+        if bad:
+            w["since"] = w["since"] or ts
+            if not w["told"] and ts - w["since"] >= 120 and w["count"] < 3:
+                w["told"], w["count"] = True, w["count"] + 1
+                n = len(self.store.holdings)
+                names = ", ".join(display_symbol(s) for s in bad[:5]) + ("…" if len(bad) > 5 else "")
+                await self.send(int(uid), f"⚠️ <b>Prices aren't updating for {len(bad)} of your {n} stocks</b>\n{html.escape(names)}\n\n"
+                                          "Until they do, the dashboard shows old prices and stop-loss alerts for these stocks can't "
+                                          "warn you. Check your broker's app if you need to act. I keep retrying and will tell you when it's fixed.")
+        else:
+            if w["told"]:
+                await self.send(int(uid), "✅ Prices are updating again. Your dashboard and alerts are back to normal.")
+            w.update(since=0.0, told=False)
+        for s in self.store.holdings:                # a one-day jump this big is nearly always a split or a bad price
+            q = self.engine.quotes.get(s)
+            if q and q.prev_close and abs(q.change_pct) > 25 and s not in w["odd"]:
+                w["odd"].add(s)
+                await self.send(int(uid), f"❓ <b>{html.escape(display_symbol(s))} shows {q.change_pct:+.0f}% today</b> "
+                                          f"({rupees(q.prev_close)} → {rupees(q.price)}). That's unusual: it may be a split, a bonus issue "
+                                          "or a wrong price. Check it in your broker's app before you act.")
+
+    def remember_prices(self):
+        """Once a day after the market closes, keep the last prices in the backup, so a restart never shows none."""
+        t = datetime.now(IST)
+        day = t.strftime("%Y-%m-%d")
+        px = self.store.root.get("px") or {}
+        if t.hour * 60 + t.minute < 15 * 60 + 50 or px.get("day") == day:
+            return
+        got = self.engine.remember()
+        if got:
+            self.store.root["px"] = {"day": day, "p": got}
+            self.engine.recall(got)
+            self.store.save()
+            if self.owners():
+                self.schedule_backup(str(self.owners()[0]))
 
     async def clear_old_keyboards(self):
         """Once per person: take away the old button keyboard (Telegram keeps it on the phone
@@ -774,6 +825,7 @@ class Bot:
         # current holdings: the file decides (unless "add" was written with the file)
         replaced = False
         if open_lots or kind == "tradebook":
+            keep_dates(self.store.data.get("lots") or {}, open_lots)
             if not add_only:
                 self.store.holdings.clear()
                 self.store.data["lots"] = {}
@@ -3571,6 +3623,7 @@ class Bot:
             if int(time.time()) % 900 < 30:
                 config.trim_memory()
                 await self.data_meter_job()
+                self.remember_prices()
             try:
                 await self.lt_track_job()
             except Exception:  # noqa: BLE001
@@ -3578,6 +3631,7 @@ class Bot:
             for uid in self.store.all_users():
                 with self.store.as_user(uid):
                     try:
+                        await self.price_watch_job()
                         await self.daily_broker_jobs(sent)
                         await self.event_reminders(sent)
                         await self.growth_snapshot(sent)
@@ -3796,7 +3850,7 @@ class Bot:
         await self.send(chat_id, "\n".join(lines))
 
     def portfolio_text(self) -> str:
-        s = portfolio_summary(self.store, self.engine.quotes)
+        s = portfolio_summary(self.store, self.engine.shown)
         if not s["rows"]:
             return "Your portfolio is empty. Add a stock with /buy INFY 10 1540"
         lines = ["<b>Your portfolio</b>"]
@@ -4643,6 +4697,8 @@ class Bot:
                 body["r"]["ltt"] = r["lt_track"]         # record of past long-term picks
             if r.get("vapid"):
                 body["r"]["vk"] = r["vapid"]             # phone-notification keys
+            if r.get("px"):
+                body["r"]["px"] = r["px"]                # last closing prices, changes once a day
         return json.dumps(body, separators=(",", ":"))
 
     async def _read_pinned(self, chat_id) -> tuple[dict | None, int | None, str]:
@@ -4720,6 +4776,9 @@ class Bot:
                     root["lt_track"] = rr["ltt"]
                 if rr.get("vk") and not root.get("vapid"):
                     root["vapid"] = rr["vk"]
+                if rr.get("px") and not root.get("px"):
+                    root["px"] = rr["px"]
+                    self.engine.recall(rr["px"].get("p"))
                 if rr.get("aif") and not root.get("ai_log"):
                     root["ai_log_file"] = rr["aif"]
                     try:

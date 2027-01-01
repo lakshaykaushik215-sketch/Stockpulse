@@ -151,16 +151,21 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "newest_trade_min": round(min(ages) / 60) if ages else None,
                 "oldest_trade_hours": round(max(ages) / 3600, 1) if ages else None,
                 "source_error": re.sub(r"[?&](crumb|key|token)=[^&\s'\"]*", "", str(src.get("error") or ""))[:160] or None,
-                "source_mode": src.get("mode"), "backup": engine.backup.status}
+                "source_mode": src.get("mode")}
+
+    def stale() -> dict | None:
+        """Held stocks shown with a saved (old) price because no live one has arrived yet."""
+        old = [s for s in store.holdings if s not in engine.quotes and s in engine.saved]
+        return {"n": len(old), "since": min(engine.saved[s].market_time for s in old)} if old else None
 
     def snapshot() -> dict:
-        view = engine.quotes
+        view = engine.shown
         mine = engine.user_symbols(store.uid) | set(config.INDICES)
         quotes = {s: view[s].to_dict() | {"label": display_symbol(s)} for s in mine if s in view}
         return {"type": "tick", "ts": time.time(), "source": engine.source.name,
                 "interval": round(getattr(engine, "current_pace", engine.interval)), "cycle_ms": engine.last_cycle_ms,
                 "health": engine.health(),
-                "quotes": quotes, "portfolio": portfolio_summary(store, engine.quotes),
+                "quotes": quotes, "portfolio": portfolio_summary(store, engine.shown), "stale": stale(),
                 "watchlist": store.watchlist, "indices": list(config.INDICES),
                 "plans": store.data.get("plans") or {}, "advice": store.data.get("advice_state") or {}}
 
@@ -261,6 +266,43 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
             raise HTTPException(400, "Type something")
         b, uid = _bot()
         return {"replies": await b.run_for_web(uid, text)}
+
+    @app.get("/api/buydates")
+    async def get_dates():
+        """Each stock's buy date. Stocks bought in several dated parts are left alone."""
+        out = []
+        for s in store.holdings:
+            lots = store.lots(s)
+            undated = [l for l in lots if not l.get("date")]
+            if undated or len(lots) == 1:
+                out.append({"symbol": s, "label": display_symbol(s), "qty": round(sum(l["qty"] for l in (undated or lots)), 4),
+                            "avg": store.holdings[s]["avg"], "date": None if undated else lots[0]["date"][:10]})
+        out.sort(key=lambda x: (x["date"] is not None, x["label"]))
+        return {"stocks": out, "missing": sum(1 for x in out if not x["date"])}
+
+    @app.post("/api/buydates")
+    async def set_dates(body: dict):
+        from datetime import date, datetime, timedelta, timezone
+        today = datetime.now(timezone(timedelta(hours=5, minutes=30))).date()
+        good = {}
+        for raw, v in (body.get("dates") or {}).items():
+            sym = normalize_symbol(str(raw))
+            if sym not in store.holdings:
+                continue
+            try:
+                d = date.fromisoformat(str(v))
+            except ValueError:
+                raise HTTPException(400, f"{display_symbol(sym)}: that date isn't valid")
+            if d > today or d.year < 1990:
+                raise HTTPException(400, f"{display_symbol(sym)}: the date can't be in the future" if d > today
+                                    else f"{display_symbol(sym)}: that date is too old")
+            good[sym] = d.isoformat()
+        n = 0
+        for sym, d in good.items():
+            lots = store.lots(sym)
+            if [l for l in lots if not l.get("date")] or len(lots) == 1:
+                n += bool(store.set_buy_date(sym, d))
+        return {"ok": True, "saved": n}
 
     @app.get("/api/habits")
     async def api_habits():

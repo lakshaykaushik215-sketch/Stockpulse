@@ -337,10 +337,16 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
     is_index = {INDEX_ETF, "NIFTYBEES.BO", "SETFNIF50.NS", "SETFNIF50.BO", "UTINIFTETF.NS", "ICICINIFTY.NS",
                 "JUNIORBEES.NS", "NIFTYBEES", "590103.BO"}
     index_w = sum(r["weight"] for r in rows if r["symbol"] in is_index)
-    stocks = [r for r in rows if r["symbol"] not in is_index]
+    from .sectors import GOLD, METALS, fund_group
+    funds = {r["symbol"]: g for r in rows if (g := fund_group(r["symbol"]))}
+    for s, g in funds.items():
+        if s not in is_index:
+            next(r for r in rows if r["symbol"] == s)["fund"] = g
+    everything = [r for r in rows if r["symbol"] not in is_index]
+    stocks = [r for r in everything if not r.get("fund")]      # companies; funds aren't "weak" or "low-price"
     flags, actions = [], []
     score = 100
-    for r in sorted(stocks, key=lambda r: -r["weight"]):
+    for r in sorted(everything, key=lambda r: -r["weight"]):
         if r["weight"] > MAX_STOCK:
             score -= 10
             flags.append(f"{r['weight'] * 100:.0f}% of your money is in {r['symbol'].rsplit('.', 1)[0]} (safer: under 20%)")
@@ -354,6 +360,20 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
         if w > MAX_SECTOR and sec != "Other":
             score -= 10
             flags.append(f"{w * 100:.0f}% of your money is in {sec} (safer: under 35%)")
+    # Copper, steel, Vedanta, silver and gold often move together, so they are also counted as one
+    metal_rows = sorted((r for r in rows if r["sector"] in METALS or r["sector"] == GOLD), key=lambda r: -r["weight"])
+    metal_co = sum(r["weight"] for r in metal_rows if r["sector"] in METALS)
+    metal_w = sum(r["weight"] for r in metal_rows)
+    metals = None
+    if metal_w > MAX_SECTOR:
+        if metal_co <= MAX_SECTOR and metal_w - metal_co <= MAX_SECTOR:       # not already flagged above
+            score -= 10
+        need = total * (metal_w / MAX_SECTOR - 1)
+        flags[:] = [f for f in flags if not any(f.endswith(f"is in {m} (safer: under 35%)") for m in (*METALS, GOLD))]
+        metals = {"weight": metal_w, "companies": metal_co, "gold_silver": metal_w - metal_co,
+                  "names": [_name(r["symbol"]) for r in metal_rows[:3]], "need": round(need, -3)}
+        flags.append(f"{metal_w * 100:.0f}% of your money is in metals altogether: {metal_co * 100:.0f}% metal companies and "
+                     f"{(metal_w - metal_co) * 100:.0f}% gold and silver (safer: under 35%). They often fall together")
     if len(stocks) < 5:
         score -= 15
         flags.append(f"Only {len(stocks)} stock{'s' if len(stocks) != 1 else ''}: one bad result can hurt a lot (aim for 8–15)")
@@ -380,7 +400,7 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
             score -= 4
             flags.append(f"{r['symbol'].rsplit('.', 1)[0]} is a risky low-price stock (weak company numbers or a long fall)")
             weak.append(r)
-    held_secs: dict[str, int] = {}
+    held_secs: dict[str, int] = {m: 99 for m in METALS} if metals else {}      # no more metal stocks for now
     for r in stocks:
         held_secs[r["sector"]] = held_secs.get(r["sector"], 0) + 1
     if rk:
@@ -414,23 +434,28 @@ def doctor(holdings: dict, prices: dict, lots: dict, rk: list[dict] | None, sect
     if good:
         actions.append({"do": "keep", "symbols": [r["symbol"] for r in good],
                         "text": "Keep: " + ", ".join(r["symbol"].rsplit(".", 1)[0] for r in good[:6]) + " (rank well)"})
-    plan = simple_plan(stocks, weak, index_w, actions, n_ranked)
+    plan = simple_plan(everything, weak, index_w, actions, n_ranked, metals)
     if low_w > 0.10:
         msg = "Don't put more money into low-price stocks: keep them under 10% of your portfolio."
         plan = [msg] if plan[0].startswith("Nothing") else (plan[:1] + [msg] + plan[1:])[:4]
     return {"score": max(0, min(100, score)), "rows": rows, "flags": flags, "actions": actions, "sectors": secs, "plan": plan,
-            "index_weight": index_w, "stocks": len(stocks), "total": total}
+            "index_weight": index_w, "stocks": len(stocks), "total": total, "metals": metals}
 
 
 def _name(s: str) -> str:
     return s.rsplit(".", 1)[0]
 
 
+def _lakh(x: float) -> str:
+    return f"₹{x / 1e5:.1f} lakh" if x >= 1e5 else f"₹{x:,.0f}"
+
+
 def _join(names: list[str]) -> str:
     return names[0] if len(names) == 1 else ", ".join(names[:-1]) + " and " + names[-1]
 
 
-def simple_plan(stocks: list[dict], weak: list[dict], index_w: float, actions: list[dict], n_ranked: int) -> list[str]:
+def simple_plan(stocks: list[dict], weak: list[dict], index_w: float, actions: list[dict], n_ranked: int,
+                metals: dict | None = None) -> list[str]:
     """At most 4 short steps in plain words, most important first. No selling needed for most of it:
     new money goes where it's needed, which also avoids tax."""
     steps = []
@@ -443,6 +468,10 @@ def simple_plan(stocks: list[dict], weak: list[dict], index_w: float, actions: l
         if taxed:
             t += (f" If you want to sell some, wait until {datetime.strptime(taxed['tax']['on'], '%Y-%m-%d').strftime('%d %b %Y')}"
                   f" to save about ₹{taxed['tax']['saved']:,.0f} tax.")
+        steps.append(t)
+    if metals:
+        t = (f"Put new money outside metals for now ({_join(metals['names'])} are your biggest). About {_lakh(metals['need'])} "
+             "added elsewhere over the coming months brings metals under 35% without selling.")
         steps.append(t)
     swaps = [a for a in actions if a["do"] == "review" and a.get("alt")]
     if swaps:

@@ -176,6 +176,7 @@ class Store:
 
     def set_holdings(self, items: dict, replace_all: bool = False):
         """Bulk import: set exact qty/avg (and optional buy date) for each symbol, no averaging."""
+        before = {s: list(l) for s, l in (self.data.get("lots") or {}).items()}
         if replace_all:
             self.holdings.clear()
             self.data["lots"] = {}
@@ -183,6 +184,8 @@ class Store:
             qty, avg = v[0], v[1]
             when = v[2] if len(v) > 2 else None
             self.data.setdefault("lots", {})[sym] = [{"qty": qty, "price": round(avg, 4), "date": when}]
+        keep_dates(before, self.data.get("lots") or {})
+        for sym in items:
             self._sync_holding(sym)
         self.save()
 
@@ -276,6 +279,24 @@ class Store:
             out |= set(u.get("holdings", {})) | set(u.get("watchlist", [])) | {a["symbol"] for a in u.get("alerts", [])} \
                 | set(u.get("plans", {}))
         return out
+
+
+def keep_dates(old: dict, new: dict) -> int:
+    """After an import: a file without buy dates mustn't wipe the dates already set. A stock whose
+    share count and average price didn't change keeps its old purchases."""
+    n = 0
+    for sym, lots in new.items():
+        was = old.get(sym) or []
+        if any(l.get("date") for l in lots) or not any(l.get("date") for l in was):
+            continue
+        q1, q2 = sum(l["qty"] for l in was), sum(l["qty"] for l in lots)
+        if not q2 or abs(q1 - q2) > 1e-6:
+            continue
+        a1, a2 = (sum(l["qty"] * l["price"] for l in x) / q2 for x in (was, lots))
+        if a2 and abs(a1 / a2 - 1) < 0.005:
+            new[sym] = was
+            n += 1
+    return n
 
 
 def portfolio_summary(store: Store, quotes: dict) -> dict:

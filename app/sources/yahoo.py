@@ -37,6 +37,7 @@ class YahooSource(PriceSource):
         self.bg_next = 0.0                            # background history requests are spaced out
         self.host_i = 0
         self.last_fetch: dict[str, float] = {}
+        self.got_at: dict[str, float] = {}            # when Yahoo last really answered for each stock
         self.cache: dict[str, Quote] = {}
         self.last_error = ""
         self.last_ok = 0.0
@@ -221,6 +222,7 @@ class YahooSource(PriceSource):
             self.last_ok = time.time()
             self.last_error = ""
             self.cache.update(got)
+            self.got_at.update(dict.fromkeys(got, time.time()))
         # Return everything we know, so stocks not refreshed this second keep their last price
         return {s: self.cache[s] for s in symbols if s in self.cache}
 
