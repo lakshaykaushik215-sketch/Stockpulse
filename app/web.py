@@ -151,7 +151,7 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
                 "newest_trade_min": round(min(ages) / 60) if ages else None,
                 "oldest_trade_hours": round(max(ages) / 3600, 1) if ages else None,
                 "source_error": re.sub(r"[?&](crumb|key|token)=[^&\s'\"]*", "", str(src.get("error") or ""))[:160] or None,
-                "source_mode": src.get("mode")}
+                "source_mode": src.get("mode"), "backup": engine.backup.status}
 
     def snapshot() -> dict:
         view = engine.quotes

@@ -28,6 +28,8 @@ class PriceEngine:
         self.extra: dict[tuple[str, str], float] = {}   # (user, symbol) viewed recently -> time
         self._subs: set[asyncio.Queue] = set()
         self.last_cycle_ms = 0
+        from .sources.backup import Backup
+        self.backup = Backup()
         self._gone: set[str] = set()                 # tracked stocks with no price yet
         self._retry = 5.0
         self.records: dict[str, dict] = {}       # symbol -> {"ath", "ath_date", "high52", "_fetched"}
@@ -248,6 +250,8 @@ class PriceEngine:
 
     async def run(self):
         asyncio.create_task(self.refresh_records())
+        if self.source.name != "mock":
+            asyncio.create_task(self.backup.test())
         while True:
             t0 = time.time()
             try:
