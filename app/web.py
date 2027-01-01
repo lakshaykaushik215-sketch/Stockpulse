@@ -135,7 +135,19 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         return {"ok": True, "bot": "running" if hb.get("t") else hb.get("error", "starting"),
                 "memory_mb": round(config.memory_mb() or 0),
                 "uptime_min": round((time.time() - config.PROCESS_START) / 60),
-                "data_mb_month": round(config.data_gb() * 1000)}
+                "data_mb_month": round(config.data_gb() * 1000), "prices": price_check()}
+
+    def price_check() -> dict:
+        """Counts only (no stock names, the page is public): how many tracked stocks have a live price."""
+        syms = [s for s in engine.symbols() if not s.startswith("^")]
+        view = engine.quotes
+        have = [view[s] for s in syms if s in view and view[s].price]
+        ages = [time.time() - q.market_time for q in have if q.market_time]
+        src = engine.source.health() if hasattr(engine.source, "health") else {}
+        return {"tracked": len(syms), "with_price": len(have), "missing": len(syms) - len(have),
+                "newest_trade_min": round(min(ages) / 60) if ages else None,
+                "oldest_trade_hours": round(max(ages) / 3600, 1) if ages else None,
+                "source_error": bool(src.get("error"))}
 
     def snapshot() -> dict:
         view = engine.quotes
