@@ -202,3 +202,10 @@ app/static/index.html dashboard
 Symbols: plain names mean NSE (`INFY` becomes `INFY.NS`). Add `.BO` for BSE. `NIFTY`, `SENSEX` and `BANKNIFTY` work as shortcuts.
 
 *Not investment advice. Prices from free sources may be delayed or wrong, so check with your broker before trading.*
+
+## Staying inside Render's free data allowance
+
+Render's free plan includes 5 GB of outbound data a month. StockPulse fetches prices every 15 seconds in
+market hours (5 seconds while a dashboard is open) and every 30 minutes when the market is closed, and the
+dashboard pauses when it isn't on screen. A built-in meter counts the month's data (`data_mb_month` on
+`/healthz`), warns the owner in Telegram at 3 GB and slows price updates to every 5 minutes at 4 GB.
