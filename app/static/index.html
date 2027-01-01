@@ -395,7 +395,7 @@ function render(s) {
   if (!demo && h.error) {
     $("dot").className = "dot"; $("status").textContent = "Price feed problem";
     const b = $("banner"); b.style.display = "block"; b.style.background = "var(--down-bg)";
-    b.textContent = "Prices aren't updating: " + h.error + (h.last_ok ? " (last good update " + new Date(h.last_ok * 1000).toLocaleTimeString("en-IN") + ")" : "") + ". Run check.bat to test your connection.";
+    b.textContent = "Prices aren't updating: " + h.error + (h.last_ok ? " (last good update " + new Date(h.last_ok * 1000).toLocaleTimeString("en-IN") + ")" : "") + ". It retries by itself. Until then you see the last prices it got.";
   } else if (!demo && $("banner").style.background) { $("banner").style.display = "none"; $("banner").style.background = ""; }
 
   // stats
@@ -405,6 +405,11 @@ function render(s) {
   $("s-day-pct").textContent = sgn(p.day_pct) + "%"; $("s-day-pct").className = "sub num " + cls(p.day_pct);
   $("s-pnl").textContent = sgn(p.pnl); $("s-pnl").className = "value num " + cls(p.pnl);
   $("s-pnl-pct").textContent = sgn(p.pnl_pct) + "%"; $("s-pnl-pct").className = "sub num " + cls(p.pnl_pct);
+  if (p.no_price) {      // some prices haven't arrived: a total now would be wrong
+    for (const id of ["s-current", "s-day", "s-pnl"]) { $(id).textContent = "…"; $(id).className = "value num"; }
+    $("s-day-pct").textContent = ""; $("s-pnl-pct").className = "sub muted";
+    $("s-pnl-pct").textContent = `waiting for ${p.no_price} of ${p.rows.length} prices`;
+  }
   const n = q["^NSEI"];
   if (n && $("s-nifty")) { $("s-nifty").textContent = fmt(n.price); $("s-nifty-chg").textContent = sgn(n.change) + " (" + sgn(n.change_pct) + "%)"; $("s-nifty-chg").className = "sub num " + cls(n.change); }
 
@@ -414,9 +419,9 @@ function render(s) {
     <tr class="row ${flash(r.symbol, r.ltp)}" data-sym="${esc(r.symbol)}">
       <td><div class="sym">${esc(q[r.symbol]?.label || r.symbol)}</div><div class="name"><span class="show-xs">${fmt(r.qty, 0)} sh · </span>${esc(r.name)}</div>${chip((s.advice || {})[r.symbol])}</td>
       <td class="num hide-xs">${fmt(r.qty, 0)}</td><td class="num hide-sm">${fmt(r.avg)}</td>
-      <td class="num"><b>${fmt(r.ltp)}</b></td>
-      <td class="num"><span class="pill ${cls(r.day_pct)}">${sgn(r.day_pct)}%</span></td>
-      <td class="num ${cls(r.pnl)}">${phone() ? (r.pnl >= 0 ? "+" : "-") + fmt(Math.abs(r.pnl), 0) : sgn(r.pnl)}<div style="font-size:11.5px">${sgn(r.pnl_pct)}%</div></td>
+      <td class="num"><b>${r.ltp ? fmt(r.ltp) : "…"}</b></td>
+      <td class="num">${r.ltp ? `<span class="pill ${cls(r.day_pct)}">${sgn(r.day_pct)}%</span>` : "…"}</td>
+      <td class="num ${cls(r.pnl)}">${!r.ltp ? '<span class="muted">no price yet</span>' : phone() ? (r.pnl >= 0 ? "+" : "-") + fmt(Math.abs(r.pnl), 0) : sgn(r.pnl)}${r.ltp ? `<div style="font-size:11.5px">${sgn(r.pnl_pct)}%</div>` : ""}</td>
       <td class="num hide-sm">${fmt(r.high)}<div style="font-size:11.5px" class="muted">${r.high_time ? tm(r.high_time) : ""}</div></td>
       <td class="num hide-xs">${r.from_ath_pct == null ? "—" : r.from_ath_pct > -0.05 ? '<span class="pill up">ATH</span>' : `<span class="${r.from_ath_pct > -5 ? "up" : "muted"}">${fmt(r.from_ath_pct, 1)}%</span>`}</td>
       <td class="num hide-sm">${fmt(r.current)}</td>

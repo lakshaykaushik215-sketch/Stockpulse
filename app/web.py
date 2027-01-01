@@ -145,7 +145,9 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         have = [view[s] for s in syms if s in view and view[s].price]
         ages = [time.time() - q.market_time for q in have if q.market_time]
         src = engine.source.health() if hasattr(engine.source, "health") else {}
-        return {"tracked": len(syms), "with_price": len(have), "missing": len(syms) - len(have),
+        held = {h for u in store.root["users"].values() for h in u.get("holdings", {})}
+        return {"held": len(held), "held_missing": sum(1 for h in held if h not in view),
+                "tracked": len(syms), "with_price": len(have), "missing": len(syms) - len(have),
                 "newest_trade_min": round(min(ages) / 60) if ages else None,
                 "oldest_trade_hours": round(max(ages) / 3600, 1) if ages else None,
                 "source_error": re.sub(r"[?&](crumb|key|token)=[^&\s'\"]*", "", str(src.get("error") or ""))[:160] or None,

@@ -299,7 +299,8 @@ def portfolio_summary(store: Store, quotes: dict) -> dict:
                      "from_ath_pct": round((q.price / q.ath - 1) * 100, 2) if q and q.ath else None})
     rows.sort(key=lambda r: -r["current"])
     prev_val = current - day
-    return {"rows": rows, "invested": round(invested, 2), "current": round(current, 2),
+    return {"rows": rows, "no_price": sum(1 for r in rows if not r["ltp"]),      # counted at cost: totals incomplete
+            "invested": round(invested, 2), "current": round(current, 2),
             "pnl": round(current - invested, 2),
             "pnl_pct": round((current - invested) / invested * 100, 2) if invested else 0,
             "day_change": round(day, 2),

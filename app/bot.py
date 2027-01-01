@@ -3810,6 +3810,8 @@ class Bot:
                   f"Today {arrow(s['day_change'])} {signed(s['day_change'], s['day_pct'])}",
                   f"Total {arrow(s['pnl'])} {signed(s['pnl'], s['pnl_pct'])}",
                   f"<i>Updated {ist()}</i>"]
+        if s["no_price"]:
+            lines.append(f"⏳ {s['no_price']} of {len(s['rows'])} stocks have no price yet, so these totals aren't final.")
         return "\n".join(lines)
 
     async def mf_text(self) -> str:

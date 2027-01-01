@@ -31,7 +31,10 @@ class YahooSource(PriceSource):
         self.sem = asyncio.Semaphore(concurrency)
         self.crumb: str | None = None
         self.crumb_failed_at = 0.0
-        self.backoff_until = 0.0
+        self.crumb_wait = 300.0
+        self.blocked = {h: 0.0 for h in HOSTS}        # host -> time until which it asked us to stay away
+        self.pause = {h: 15.0 for h in HOSTS}
+        self.bg_next = 0.0                            # background history requests are spaced out
         self.host_i = 0
         self.last_fetch: dict[str, float] = {}
         self.cache: dict[str, Quote] = {}
@@ -48,16 +51,28 @@ class YahooSource(PriceSource):
             log.warning("Yahoo: %s", msg)
         self.last_error = msg
 
-    def _rate_limited(self):
-        self.backoff_until = time.time() + 15
-        self.host_i += 1           # try the other Yahoo host next time
-        self._fail("rate limited by Yahoo (HTTP 429), pausing 15 s")
+    @property
+    def backoff_until(self) -> float:
+        """Prices pause only while both Yahoo hosts are refusing us."""
+        return min(self.blocked.values())
+
+    def _rate_limited(self, host: str | None = None):
+        """Yahoo said "too many requests": leave that host alone (15 s, then 30, 60, 120) and use the other."""
+        host = host or self.host
+        now = time.time()
+        if now >= self.blocked[host]:                 # several answers from one burst count once
+            self.blocked[host] = now + self.pause[host]
+            self.pause[host] = min(self.pause[host] * 2, 120.0)
+        if self.host == host:
+            self.host_i += 1
+        if self.backoff_until > now:
+            self._fail("Yahoo is limiting requests (HTTP 429), retrying shortly")
 
     # ---------- batched quotes with crumb ----------
     async def _get_crumb(self) -> str | None:
         if self.crumb:
             return self.crumb
-        if time.time() - self.crumb_failed_at < 300:
+        if time.time() - self.crumb_failed_at < self.crumb_wait:
             return None
         try:
             await self.client.get("https://fc.yahoo.com", timeout=6)   # sets the session cookie (404 is normal)
@@ -68,13 +83,15 @@ class YahooSource(PriceSource):
             text = r.text.strip()
             if r.status_code == 200 and text and "<" not in text and len(text) < 40:
                 self.crumb = text
+                self.crumb_wait = 300.0
                 log.info("Yahoo session ready (batched quotes)")
                 return text
-            if r.status_code == 429:
-                self._rate_limited()
+            # A 429 here is about this one endpoint (Yahoo often refuses it to cloud servers). It must
+            # not pause the per-stock prices, which still work.
         except httpx.HTTPError as e:
-            self._fail(f"crumb request failed: {e!r}")
+            log.info("crumb request failed: %r", e)
         self.crumb_failed_at = time.time()
+        self.crumb_wait = min(self.crumb_wait * 2, 6 * 3600.0)      # 10 min, 20 min ... 6 hours
         return None
 
     async def _batch(self, symbols: list[str]) -> dict[str, Quote] | None:
@@ -121,19 +138,34 @@ class YahooSource(PriceSource):
 
     # ---------- per-symbol chart fallback ----------
     async def _chart(self, sym: str, interval: str, rng: str, events: str | None = None) -> dict | None:
-        if time.time() < self.backoff_until:
-            return None
-        async with self.sem:
-            try:
-                r = await self.client.get(f"{self.host}/v8/finance/chart/{sym}",
-                                          params={"interval": interval, "range": rng,
-                                                  **({"events": events} if events else {})})
-            except httpx.HTTPError as e:
-                self._fail(f"network error: {e!r}")
+        background = rng != "1d"                     # history for the picks and AI: live prices go first
+        if background:
+            now = time.time()
+            at = max(now, self.bg_next)
+            self.bg_next = at + 0.25
+            await asyncio.sleep(at - now)
+            if time.time() < self.backoff_until:
+                await asyncio.sleep(min(30.0, self.backoff_until - time.time() + 0.5))
+        r = None
+        for _ in HOSTS:                              # if one Yahoo host refuses, ask the other
+            host = next((h for h in (self.host, *HOSTS) if self.blocked[h] <= time.time()), None)
+            if not host:
                 return None
+            async with self.sem:
+                try:
+                    r = await self.client.get(f"{host}/v8/finance/chart/{sym}",
+                                              params={"interval": interval, "range": rng,
+                                                      **({"events": events} if events else {})})
+                except httpx.HTTPError as e:
+                    self._fail(f"network error: {e!r}")
+                    return None
+            if r.status_code != 429:
+                break
+            self._rate_limited(host)
         if r.status_code == 429:
-            self._rate_limited()
             return None
+        if r.status_code == 200:
+            self.pause[host] = 15.0
         if r.status_code != 200:
             if r.status_code != 404:
                 self._fail(f"chart request returned HTTP {r.status_code}")
@@ -179,7 +211,8 @@ class YahooSource(PriceSource):
             # when the market is shut and refreshes are 30 minutes apart); then the 5 oldest.
             new = [s for s in symbols if s not in self.cache]
             old = sorted((s for s in symbols if s in self.cache), key=lambda s: self.last_fetch.get(s, 0))
-            due = (new + old[:max(0, 5 - len(new))])[:40]
+            late = [s for s in old if now - self.last_fetch.get(s, 0) > 600]   # market shut: refresh them all
+            due = (new + (late or old[:max(0, 5 - len(new))]))[:60]
             for s in due:
                 self.last_fetch[s] = now
             results = await asyncio.gather(*(self._one(s) for s in due))

@@ -28,6 +28,8 @@ class PriceEngine:
         self.extra: dict[tuple[str, str], float] = {}   # (user, symbol) viewed recently -> time
         self._subs: set[asyncio.Queue] = set()
         self.last_cycle_ms = 0
+        self._gone: set[str] = set()                 # tracked stocks with no price yet
+        self._retry = 5.0
         self.records: dict[str, dict] = {}       # symbol -> {"ath", "ath_date", "high52", "_fetched"}
         self.events: list[dict] = []             # new highs, consumed by the bot
         self._linked: set[str] = set()
@@ -231,6 +233,19 @@ class PriceEngine:
             return max(self.interval, self.WATCHED_PACE if self._subs else self.MARKET_PACE)
         return max(self.interval, self.CLOSED_PACE)
 
+    def _price_missing(self, waited: float) -> bool:
+        """A tracked stock has no price: refresh now instead of waiting out a long pause. This happens
+        at startup (saved stocks are restored after the first round) and after an upload. Stocks the
+        price site doesn't know are retried less and less often."""
+        gone = {s for s in self.symbols() if s not in self.yahoo_quotes and s not in self.broker_quotes}
+        if gone - self._gone:                       # something new: start with quick retries
+            self._retry = 5.0
+        self._gone = gone
+        if not gone or waited < self._retry:
+            return False
+        self._retry = min(self._retry * 2, self.CLOSED_PACE)
+        return True
+
     async def run(self):
         asyncio.create_task(self.refresh_records())
         while True:
@@ -253,5 +268,5 @@ class PriceEngine:
             end = t0 + wait
             while time.time() < end:              # wake early when a dashboard opens or the market opens
                 await asyncio.sleep(min(5.0, max(0.05, end - time.time())))
-                if self.pace() < wait:
+                if self.pace() < wait or self._price_missing(time.time() - t0):
                     break
