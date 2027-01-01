@@ -1,6 +1,7 @@
 """Website: live dashboard pushed over a WebSocket every refresh."""
 import asyncio
 import json
+import re
 import time
 from pathlib import Path
 
@@ -147,7 +148,8 @@ def create_app(engine: PriceEngine, store: Store) -> FastAPI:
         return {"tracked": len(syms), "with_price": len(have), "missing": len(syms) - len(have),
                 "newest_trade_min": round(min(ages) / 60) if ages else None,
                 "oldest_trade_hours": round(max(ages) / 3600, 1) if ages else None,
-                "source_error": bool(src.get("error"))}
+                "source_error": re.sub(r"[?&](crumb|key|token)=[^&\s'\"]*", "", str(src.get("error") or ""))[:160] or None,
+                "source_mode": src.get("mode")}
 
     def snapshot() -> dict:
         view = engine.quotes

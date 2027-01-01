@@ -175,7 +175,11 @@ class YahooSource(PriceSource):
             # Fallback: at most ~5 chart requests per second, oldest symbols first.
             self.mode = "per-stock"
             now = time.time()
-            due = sorted(symbols, key=lambda s: self.last_fetch.get(s, 0))[:5]
+            # Stocks with no price yet are always fetched (else a new list takes hours to fill
+            # when the market is shut and refreshes are 30 minutes apart); then the 5 oldest.
+            new = [s for s in symbols if s not in self.cache]
+            old = sorted((s for s in symbols if s in self.cache), key=lambda s: self.last_fetch.get(s, 0))
+            due = (new + old[:max(0, 5 - len(new))])[:40]
             for s in due:
                 self.last_fetch[s] = now
             results = await asyncio.gather(*(self._one(s) for s in due))
